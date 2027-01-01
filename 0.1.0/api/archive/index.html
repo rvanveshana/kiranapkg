@@ -62,6 +62,11 @@ BEFORE extraction, and validated as a real KiranaLang package/tool/SDK."><script
 </tbody></table></div></div>
 <div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span><code>true</code> if <code>entry</code> is safe to extract under a target directory.</span></div>
 </section>
+<section class="api-card" id="fn-tar_bin">
+<div class="sig"><span class="kind-pill kind-fn">FUNCTION</span> <span class="kw">def</span> <span class="sig-call"><strong class="sym-name">tar_bin</strong><span class="arg-punct">(</span><span class="arg-punct">)</span></span> <span class="arr">-&gt;</span> <span class="ty">str</span></div>
+<div class="kdoc-summary"><p>Returns the platform-safe <code>tar</code> executable (<code>System32\tar.exe</code> bsdtar on Windows to avoid GNU tar <code>D:</code> host errors).</p></div>
+<div class="kdoc-ret"><span class="ret-lbl">Returns</span> <span>Executable path or <code>&quot;tar&quot;</code>.</span></div>
+</section>
 <section class="api-card" id="fn-inspect_archive_safety">
 <div class="sig"><span class="kind-pill kind-fn">FUNCTION</span> <span class="kw">def</span> <span class="sig-call"><strong class="sym-name">inspect_archive_safety</strong><span class="arg-punct">(</span><span class="arg-name">archive_path</span><span class="arg-punct">: </span><span class="ty">str</span><span class="arg-punct">)</span></span> <span class="arr">-&gt;</span> <span class="ty">dict</span></div>
 <div class="kdoc-summary"><p>Lists entries inside a <code>.tar.gz</code>, <code>.tgz</code>, or <code>.zip</code> archive and rejects any unsafe member paths.</p></div>
@@ -101,6 +106,7 @@ BEFORE extraction, and validated as a real KiranaLang package/tool/SDK."><script
 <a class="toc-h3" href="#fn-compute_sha256">compute_sha256()</a>
 <a class="toc-h3" href="#fn-parse_sha256sums">parse_sha256sums()</a>
 <a class="toc-h3" href="#fn-is_safe_archive_entry">is_safe_archive_entry()</a>
+<a class="toc-h3" href="#fn-tar_bin">tar_bin()</a>
 <a class="toc-h3" href="#fn-inspect_archive_safety">inspect_archive_safety()</a>
 <a class="toc-h3" href="#fn-extract_archive">extract_archive()</a>
 <a class="toc-h3" href="#fn-validate_kirana_package">validate_kirana_package()</a>
