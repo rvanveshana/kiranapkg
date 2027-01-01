@@ -1,0 +1,71 @@
+# kirana: language=en
+## kiranapkg.main — Standalone CLI Entrypoint for KiranaPkg (`kpkg`).
+
+from kirana.sys import argv, exit
+from kirana.json import encode as json_encode
+from diag import DiagLog
+from cli import parse_cli_args, usage_text
+from commands import (
+    cmd_init, cmd_search, cmd_add, cmd_sync, cmd_remove,
+    cmd_list, cmd_doctor, cmd_cache, cmd_version
+)
+
+## Dispatches a parsed CLI command and emits either human-friendly diagnostics or strict JSON.
+## @returns `none` (exits with status `0`, `1`, or `2`).
+def main():
+    opts = parse_cli_args(argv())
+    diag = DiagLog(opts["json"])
+
+    if opts["error"] != "":
+        diag.err("E_CLI_USAGE", str(opts["error"]), str(opts["hint"]))
+        if opts["json"]:
+            print(json_encode({"ok": false, "command": "", "diagnostics": diag.to_dict()}))
+        else:
+            print("")
+            print(usage_text())
+        exit(2)
+
+    if opts["help"]:
+        print(usage_text())
+        return none
+
+    cmd = str(opts["command"])
+    res = {}
+    if cmd == "init":
+        res = cmd_init(opts, diag)
+    elif cmd == "search":
+        res = cmd_search(opts, diag)
+    elif cmd == "add" or cmd == "install":
+        res = cmd_add(opts, diag)
+    elif cmd == "sync":
+        res = cmd_sync(opts, diag, false)
+    elif cmd == "update":
+        res = cmd_sync(opts, diag, true)
+    elif cmd == "remove" or cmd == "rm":
+        res = cmd_remove(opts, diag)
+    elif cmd == "list" or cmd == "ls":
+        res = cmd_list(opts, diag)
+    elif cmd == "doctor":
+        res = cmd_doctor(opts, diag)
+    elif cmd == "cache":
+        res = cmd_cache(opts, diag)
+    elif cmd == "version":
+        res = cmd_version(opts, diag)
+    else:
+        diag.err(
+            "E_UNKNOWN_COMMAND",
+            "Unknown command '" + cmd + "'.",
+            "Valid commands: init, search, add, sync, update, remove, list, doctor, cache, version. Run 'kpkg --help'."
+        )
+        res = {"ok": false, "command": cmd, "data": {}, "diagnostics": diag.to_dict()}
+        if opts["json"]:
+            print(json_encode(res))
+        exit(2)
+
+    if opts["json"]:
+        print(json_encode(res))
+
+    if not res["ok"]:
+        exit(1)
+
+main()

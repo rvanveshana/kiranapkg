@@ -1,0 +1,214 @@
+# kirana: language=en
+## kiranapkg.paths — Cross-Platform Storage Layout, Safe Directory Ops & PATH Helpers.
+##
+## Manages the unified Kirana LocalData root (`%LOCALAPPDATA%\kirana` on Windows,
+## `~/.local/kirana` on Linux/macOS, or `$KPKG_HOME` when overridden) and project-local
+## `.kirana/deps` / `.kirana/dev_deps` trees.
+
+from kirana.sys import platform
+from kirana.process import (
+    start as proc_start, close_stdin as proc_close_stdin,
+    is_alive as proc_is_alive, read_available as proc_read_out,
+    read_err_available as proc_read_err, join as proc_join, kill as proc_kill
+)
+from kirana.files import (
+    exists, is_dir, is_file, mkdir, rmdir, remove, list_dir,
+    copy_file, path_join, dirname, env_get, cwd
+)
+from strutil import ends_with
+
+## Normalizes backslashes to forward slashes for clean cross-platform display and comparisons.
+## @param p: Input path string.
+## @returns Path with `/` separators.
+def normalize_slashes(p: str) -> str:
+    return p.replace("\\", "/")
+
+## Returns the platform-appropriate Kirana LocalData root directory.
+## @returns Absolute path to the shared Kirana data root.
+def kpkg_home() -> str:
+    override = env_get("KPKG_HOME")
+    if override != none and str(override).strip() != "":
+        return str(override).strip()
+    plat = platform()
+    if plat == "windows":
+        la = env_get("LOCALAPPDATA")
+        if la != none and str(la).strip() != "":
+            return path_join(str(la).strip(), "kirana")
+        up = env_get("USERPROFILE")
+        if up != none and str(up).strip() != "":
+            return path_join(path_join(path_join(str(up).strip(), "AppData"), "Local"), "kirana")
+        return path_join(cwd(), ".kirana_home")
+    xdg = env_get("XDG_DATA_HOME")
+    if xdg != none and str(xdg).strip() != "":
+        return path_join(str(xdg).strip(), "kirana")
+    home = env_get("HOME")
+    if home != none and str(home).strip() != "":
+        return path_join(path_join(str(home).strip(), ".local"), "kirana")
+    return path_join(cwd(), ".kirana_home")
+
+## Returns the shared archive download cache directory (`<home>/cache`).
+## @returns Cache directory path.
+def cache_dir() -> str:
+    return path_join(kpkg_home(), "cache")
+
+## Returns the global installed packages directory (`<home>/global`).
+## @returns Global packages directory path.
+def global_dir() -> str:
+    return path_join(kpkg_home(), "global")
+
+## Returns the global executable bin directory (`<home>/bin`).
+## @returns Global bin directory path.
+def bin_dir() -> str:
+    return path_join(kpkg_home(), "bin")
+
+## Returns the temporary staging directory used for atomic installs (`<home>/staging`).
+## @returns Staging directory path.
+def staging_dir() -> str:
+    return path_join(kpkg_home(), "staging")
+
+## Returns the project dependency directory (`.kirana/deps` or `.kirana/dev_deps`).
+## @param project_root: Root directory of the Kirana project.
+## @param is_dev: When `true`, returns `.kirana/dev_deps`; otherwise `.kirana/deps`.
+## @returns Target dependency directory path.
+def project_deps_dir(project_root: str, is_dev: bool = false) -> str:
+    sub = "dev_deps" if is_dev else "deps"
+    return path_join(path_join(project_root, ".kirana"), sub)
+
+## Returns the platform executable suffix (`".exe"` on Windows, `""` elsewhere).
+## @returns Executable filename extension.
+def exe_ext() -> str:
+    if platform() == "windows":
+        return ".exe"
+    return ""
+
+## Recursively creates directory `path` and any missing parent directories.
+## @param path: Target directory path.
+def ensure_dir(path: str):
+    if path == "" or is_dir(path):
+        return none
+    parent = dirname(path)
+    if parent != "" and parent != path and not is_dir(parent):
+        ensure_dir(parent)
+    if not is_dir(path):
+        mkdir(path)
+
+## Recursively deletes a file or directory tree if it exists.
+## @param path: File or directory path to remove.
+def remove_tree(path: str):
+    if not exists(path):
+        return none
+    if is_file(path):
+        remove(path)
+        return none
+    if is_dir(path):
+        entries = list_dir(path)
+        for name in entries:
+            remove_tree(path_join(path, name))
+        rmdir(path)
+
+## Recursively copies a directory tree from `src` to `dst`, skipping `.git` metadata.
+## @param src: Source directory path.
+## @param dst: Destination directory path.
+## @returns Total number of files copied.
+def copy_tree(src: str, dst: str) -> int:
+    ensure_dir(dst)
+    copied = 0
+    entries = list_dir(src)
+    for name in entries:
+        if name == ".git":
+            continue
+        src_item = path_join(src, name)
+        dst_item = path_join(dst, name)
+        if is_dir(src_item):
+            copied = copied + copy_tree(src_item, dst_item)
+        elif is_file(src_item):
+            copy_file(src_item, dst_item)
+            copied = copied + 1
+    return copied
+
+## Executes an external OS command with a timeout (VM + Native AOT safe).
+## @param cmd_args: Command and arguments list (e.g., `["tar", "-tf", "pkg.tar.gz"]`).
+## @param timeout_ms: Maximum execution time in milliseconds.
+## @returns Result dictionary with `ok`, `exit_code`, `stdout`, and `stderr`.
+def run_os_cmd(cmd_args: list, timeout_ms: int) -> dict:
+    argv_local = []
+    idx = 0
+    while idx < cmd_args.length():
+        argv_local.append(str(cmd_args[idx]))
+        idx = idx + 1
+    h_raw = -1
+    try:
+        h_raw = proc_start(argv_local)
+    except err:
+        return {"ok": false, "exit_code": -1, "stdout": "", "stderr": str(err)}
+    h: int = int(h_raw)
+    if h < 0:
+        return {"ok": false, "exit_code": -1, "stdout": "", "stderr": "failed to spawn process"}
+    proc_close_stdin(h)
+    out_chunks = []
+    err_chunks = []
+    elapsed = 0
+    step = 50
+    while proc_is_alive(h) and elapsed < timeout_ms:
+        try:
+            co = proc_read_out(h, step)
+            if co != none and str(co) != "":
+                out_chunks.append(str(co))
+        except err:
+            _ = str(err)
+        try:
+            ce = proc_read_err(h, 5)
+            if ce != none and str(ce) != "":
+                err_chunks.append(str(ce))
+        except err:
+            _ = str(err)
+        elapsed = elapsed + step
+    if proc_is_alive(h):
+        proc_kill(h)
+        proc_join(h)
+        return {
+            "ok": false, "exit_code": -1,
+            "stdout": "".join(out_chunks),
+            "stderr": "Command timed out after " + str(timeout_ms) + "ms"
+        }
+    try:
+        tail_o = proc_read_out(h, 10)
+        if tail_o != none and str(tail_o) != "":
+            out_chunks.append(str(tail_o))
+    except err:
+        _ = str(err)
+    try:
+        tail_e = proc_read_err(h, 10)
+        if tail_e != none and str(tail_e) != "":
+            err_chunks.append(str(tail_e))
+    except err:
+        _ = str(err)
+    code = proc_join(h)
+    return {
+        "ok": code == 0,
+        "exit_code": code,
+        "stdout": "".join(out_chunks),
+        "stderr": "".join(err_chunks)
+    }
+
+## Checks whether `target_dir` appears in the current process's `PATH` environment variable.
+## @param target_dir: Directory path to check (e.g., `bin_dir()`).
+## @returns `true` if `target_dir` is already on `PATH`.
+def is_dir_in_path(target_dir: str) -> bool:
+    raw = env_get("PATH")
+    if raw is none:
+        raw = env_get("Path")
+    if raw is none:
+        return false
+    sep = ";" if platform() == "windows" else ":"
+    norm_target = normalize_slashes(target_dir).lower()
+    while ends_with(norm_target, "/"):
+        norm_target = norm_target[0 : norm_target.length() - 1]
+    parts = str(raw).split(sep)
+    for p in parts:
+        np = normalize_slashes(p.strip()).lower()
+        while ends_with(np, "/"):
+            np = np[0 : np.length() - 1]
+        if np == norm_target:
+            return true
+    return false

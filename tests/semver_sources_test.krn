@@ -1,0 +1,105 @@
+# kirana: language=en
+## tests.semver_sources_test — Unit Tests for SemVer, Source Specifiers & Typo Suggestions.
+
+from kirana.testing import (
+    TestSuite, assert_eq, assert_true, assert_false, assert_contains
+)
+from semver import (
+    parse_semver, compare_versions, satisfies, pick_best_version, is_valid_range
+)
+from sources import parse_source_spec, is_valid_pkg_name, suggest_similar
+from registry import official_catalog, search_catalog
+
+def _test_semver_parsing():
+    p = parse_semver("v0.7.1")
+    assert_true(p["ok"])
+    assert_eq(p["major"], 0)
+    assert_eq(p["minor"], 7)
+    assert_eq(p["patch"], 1)
+    assert_eq(p["normalized"], "0.7.1")
+    pre = parse_semver("1.2.3-rc.1+build5")
+    assert_true(pre["ok"])
+    assert_eq(pre["pre"], "rc.1")
+    assert_false(parse_semver("not-a-ver")["ok"])
+
+def _test_semver_ranges():
+    assert_eq(compare_versions("v0.6.1", "v0.7.0"), -1)
+    assert_eq(compare_versions("1.0.0", "1.0.0-alpha.1"), 1)
+    assert_true(satisfies("v0.6.4", "^0.6.1"))
+    assert_false(satisfies("v0.7.0", "^0.6.1"))
+    assert_true(satisfies("v1.5.0", "^1.2.0"))
+    assert_false(satisfies("v2.0.0", "^1.2.0"))
+    assert_true(satisfies("v0.6.9", "~0.6.1"))
+    assert_false(satisfies("v0.7.0", "~0.6.1"))
+    assert_true(satisfies("v0.7.0", ">=0.6.1"))
+    assert_true(is_valid_range("^0.6.1"))
+    assert_false(is_valid_range("^bad"))
+
+def _test_pick_best():
+    tags = ["v0.5.0", "v0.6.0", "v0.6.1", "v0.7.0-rc.1", "v0.7.0"]
+    assert_eq(pick_best_version(tags, "latest"), "v0.7.0")
+    assert_eq(pick_best_version(tags, "^0.6.0"), "v0.6.1")
+    assert_eq(pick_best_version(tags, "0.6.0"), "v0.6.0")
+    assert_eq(pick_best_version(tags, ">=0.8.0"), "")
+
+def _test_all_five_sources():
+    s1 = parse_source_spec("kiranalint@^0.6.1", "")
+    assert_true(s1["ok"])
+    assert_eq(s1["kind"], "registry")
+    assert_eq(s1["registry_name"], "kiranalint")
+    assert_eq(s1["version_range"], "^0.6.1")
+
+    s2 = parse_source_spec("github:acme/k-http@v1.2.0", "")
+    assert_true(s2["ok"])
+    assert_eq(s2["kind"], "github")
+    assert_eq(s2["repo"], "acme/k-http")
+    assert_eq(s2["name"], "k-http")
+
+    s3 = parse_source_spec("git+https://gitlab.com/team/mylib.git#main", "")
+    assert_true(s3["ok"])
+    assert_eq(s3["kind"], "git")
+    assert_eq(s3["name"], "mylib")
+    assert_eq(s3["ref"], "main")
+
+    s4 = parse_source_spec("https://releases.example.com/foo-1.0.tar.gz", "foo")
+    assert_true(s4["ok"])
+    assert_eq(s4["kind"], "archive")
+    assert_eq(s4["name"], "foo")
+
+    s5 = parse_source_spec("path:../local-pkg", "")
+    assert_true(s5["ok"])
+    assert_eq(s5["kind"], "path")
+    assert_eq(s5["name"], "local-pkg")
+
+def _test_source_errors_and_suggestions():
+    bad_http = parse_source_spec("http://evil.com/pkg.tar.gz", "")
+    assert_false(bad_http["ok"])
+    assert_eq(bad_http["code"], "E_INSECURE_URL")
+    assert_contains(bad_http["hint"], "https://")
+
+    bad_url = parse_source_spec("https://example.com/page.html", "")
+    assert_false(bad_url["ok"])
+    assert_eq(bad_url["code"], "E_UNSUPPORTED_URL")
+    assert_contains(bad_url["hint"], ".tar.gz")
+
+    bad_name = parse_source_spec("../escape", "")
+    assert_false(bad_name["ok"])
+    assert_false(is_valid_pkg_name("../escape"))
+
+    cat = official_catalog()
+    assert_eq(suggest_similar("kirnalint", cat.keys()), "kiranalint")
+    assert_eq(suggest_similar("kirana-embed", cat.keys()), "kirana-embedded")
+    matches = search_catalog(cat, "embedded")
+    assert_true(matches.length() >= 1)
+
+## Runs the SemVer and source specifier unit test suite.
+def run_tests():
+    s = TestSuite("SemVer & Sources")
+    s.test("parse semver strings", _test_semver_parsing)
+    s.test("compare and satisfy ranges", _test_semver_ranges)
+    s.test("pick best release tag", _test_pick_best)
+    s.test("parse all 5 source specifier formats", _test_all_five_sources)
+    s.test("reject insecure URLs and suggest typos", _test_source_errors_and_suggestions)
+    s.finish()
+
+run_tests()

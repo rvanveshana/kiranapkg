@@ -1,0 +1,119 @@
+# kirana: language=en
+## kiranapkg.lockfile — Deterministic `kirana.lock` Integrity Store & Drift Detection.
+##
+## Tracks exact resolved versions, source URLs, SHA-256 digests, and scopes in `kirana.lock`
+## (schema version 1) so teammates and CI reproduce identical dependency trees.
+
+from kirana.files import exists, read_text, write_text, path_join
+from kirana.json import decode as json_decode
+from manifest import format_json_pretty
+
+## Returns the path to `kirana.lock` inside `project_dir`.
+## @param project_dir: Project root directory.
+## @returns Full path to `kirana.lock`.
+def lockfile_path(project_dir: str) -> str:
+    return path_join(project_dir, "kirana.lock")
+
+## Returns an empty v1 lockfile structure.
+## @returns Dictionary with `schema_version` (`1`) and empty `packages` map.
+def empty_lockfile() -> dict:
+    return {
+        "schema_version": 1,
+        "packages": {}
+    }
+
+## Loads `kirana.lock` from `project_dir` (returns an empty lockfile if absent).
+## @param project_dir: Project root directory.
+## @param diag: `DiagLog` instance for parse warnings/errors.
+## @returns Dict with `ok`, `exists`, `path`, and `data`.
+def load_lockfile(project_dir: str, diag) -> dict:
+    p = lockfile_path(project_dir)
+    if not exists(p):
+        return {"ok": true, "exists": false, "path": p, "data": empty_lockfile()}
+    try:
+        parsed = json_decode(read_text(p))
+        if type(parsed) != "dict" or type(parsed.get("packages")) != "dict":
+            diag.warn(
+                "W_LOCKFILE_CORRUPT",
+                "kirana.lock is missing a valid 'packages' object and will be regenerated.",
+                "Run 'kpkg sync' to rebuild a clean kirana.lock."
+            )
+            return {"ok": true, "exists": true, "path": p, "data": empty_lockfile()}
+        return {"ok": true, "exists": true, "path": p, "data": parsed}
+    except err:
+        diag.err(
+            "E_LOCKFILE_PARSE",
+            "Malformed JSON in '" + p + "'.",
+            "Delete kirana.lock and run 'kpkg sync' to regenerate it cleanly.",
+            str(err)
+        )
+        return {"ok": false, "exists": true, "path": p, "data": empty_lockfile()}
+
+## Persists `lock_data` to `kirana.lock` in `project_dir`.
+## @param project_dir: Project root directory.
+## @param lock_data: Lockfile dictionary.
+## @param diag: `DiagLog` instance.
+## @returns `true` on success.
+def save_lockfile(project_dir: str, lock_data: dict, diag) -> bool:
+    p = lockfile_path(project_dir)
+    try:
+        write_text(p, format_json_pretty(lock_data, 0) + "\n")
+        return true
+    except err:
+        diag.err(
+            "E_LOCKFILE_WRITE",
+            "Failed to write '" + p + "'.",
+            "Check directory permissions for kirana.lock.",
+            str(err)
+        )
+        return false
+
+## Upserts a locked package record in `lock_data`.
+## @param lock_data: Mutable lockfile dictionary.
+## @param name: Package name.
+## @param entry: Resolved metadata dict (`version`, `source`, `resolved`, `sha256`, `scope`, `asset`, `kind`).
+def set_lock_entry(lock_data: dict, name: str, entry: dict):
+    pkgs = lock_data.get("packages")
+    if type(pkgs) != "dict":
+        pkgs = {}
+        lock_data["packages"] = pkgs
+    pkgs[name] = entry
+
+## Removes a package entry from `lock_data`.
+## @param lock_data: Mutable lockfile dictionary.
+## @param name: Package name to remove.
+## @returns `true` if removed.
+def remove_lock_entry(lock_data: dict, name: str) -> bool:
+    pkgs = lock_data.get("packages")
+    if type(pkgs) != "dict" or not pkgs.contains(name):
+        return false
+    fresh = {}
+    for item in pkgs.items():
+        if str(item[0]) != name:
+            fresh[str(item[0])] = item[1]
+    lock_data["packages"] = fresh
+    return true
+
+## Checks for drift between `kirana.json` dependencies and `kirana.lock` entries.
+## @param manifest_data: Parsed `kirana.json` dictionary.
+## @param lock_data: Parsed `kirana.lock` dictionary.
+## @returns List of human-readable drift descriptions (empty if aligned).
+def detect_lock_drift(manifest_data: dict, lock_data: dict) -> list:
+    issues = []
+    locked = lock_data.get("packages")
+    if type(locked) != "dict":
+        locked = {}
+    declared = {}
+    for sec in ["dependencies", "devDependencies"]:
+        deps = manifest_data.get(sec)
+        if type(deps) == "dict":
+            for item in deps.items():
+                k = str(item[0])
+                declared[k] = true
+                if not locked.contains(k):
+                    issues.append("'" + k + "' is declared in kirana.json (" + sec + ") but missing from kirana.lock.")
+    for item in locked.items():
+        k = str(item[0])
+        if not declared.contains(k):
+            issues.append("'" + k + "' is present in kirana.lock but no longer listed in kirana.json.")
+    return issues

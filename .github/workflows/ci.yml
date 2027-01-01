@@ -1,0 +1,77 @@
+name: CI — Test, Native AOT & KiranaLint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            zig_target: x86_64-linux
+            ext: ""
+          - os: windows-latest
+            target: windows-x86_64
+            zig_target: x86_64-windows
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install KiranaLang toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _kirana_bin
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            URL="https://github.com/rvanveshana/kiranalang/releases/latest/download/kirana-${{ matrix.target }}.zip"
+            curl -fsSL "$URL" -o _kirana_pkg.zip
+            pwsh -NoProfile -Command "Expand-Archive -Path _kirana_pkg.zip -DestinationPath _kirana_bin -Force"
+          else
+            URL="https://github.com/rvanveshana/kiranalang/releases/latest/download/kirana-${{ matrix.target }}.tar.gz"
+            curl -fsSL "$URL" -o _kirana_pkg.tar.gz
+            tar -xzf _kirana_pkg.tar.gz -C _kirana_bin
+            chmod +x _kirana_bin/kirana
+          fi
+
+      - name: Install KiranaLint
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _lint_bin
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            curl -fsSL "https://github.com/rvanveshana/kiranalint/releases/latest/download/kiranalint-windows-x86_64.zip" -o _lint.zip
+            pwsh -NoProfile -Command "Expand-Archive -Path _lint.zip -DestinationPath _lint_bin -Force"
+          else
+            curl -fsSL "https://github.com/rvanveshana/kiranalint/releases/latest/download/kiranalint-linux-x86_64.tar.gz" -o _lint.tar.gz
+            tar -xzf _lint.tar.gz -C _lint_bin
+            chmod +x _lint_bin/kiranalint
+          fi
+
+      - name: Run KiranaLint (--kdoc --strict)
+        shell: bash
+        run: ./_lint_bin/kiranalint${{ matrix.ext }} --kdoc --strict src tests
+
+      - name: Run VM Test Suite
+        shell: bash
+        run: ./_kirana_bin/kirana${{ matrix.ext }} test
+
+      - name: Build & Smoke-Test Native AOT kpkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ./_kirana_bin/kirana${{ matrix.ext }} build src/main.krn --target ${{ matrix.zig_target }} -o "dist/kpkg${{ matrix.ext }}"
+          chmod +x "dist/kpkg${{ matrix.ext }}" || true
+          "./dist/kpkg${{ matrix.ext }}" version --json
+          "./dist/kpkg${{ matrix.ext }}" search embedded --json
+          "./dist/kpkg${{ matrix.ext }}" doctor --json

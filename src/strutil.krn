@@ -1,0 +1,111 @@
+# kirana: language=en
+## kiranapkg.strutil — Portable String Prefix, Suffix, Character & Lexicographical Helpers.
+##
+## Uses only core KiranaLang string primitives (`length`, `find`, slicing) so behavior is
+## 100% identical across the VM and Native AOT compilers.
+
+_ASCII = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+_DIGITS = "0123456789"
+_HEX_LOWER = "0123456789abcdef"
+_PKG_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+
+## Returns `true` if `text` starts with `prefix`.
+## @param text: Input string.
+## @param prefix: Expected leading substring.
+## @returns `true` if `text` begins with `prefix`.
+def starts_with(text: str, prefix: str) -> bool:
+    plen = prefix.length()
+    if plen == 0:
+        return true
+    if text.length() < plen:
+        return false
+    return text[0:plen] == prefix
+
+## Returns `true` if `text` ends with `suffix`.
+## @param text: Input string.
+## @param suffix: Expected trailing substring.
+## @returns `true` if `text` ends with `suffix`.
+def ends_with(text: str, suffix: str) -> bool:
+    slen = suffix.length()
+    if slen == 0:
+        return true
+    tlen = text.length()
+    if tlen < slen:
+        return false
+    return text[tlen - slen : tlen] == suffix
+
+## Returns `true` if `text` consists solely of one or more ASCII decimal digits (`0`–`9`).
+## @param text: Candidate digit string.
+## @returns `true` if all characters are ASCII digits.
+def is_digits(text: str) -> bool:
+    if text.length() == 0:
+        return false
+    i = 0
+    while i < text.length():
+        if _DIGITS.find(text[i : i + 1]) < 0:
+            return false
+        i = i + 1
+    return true
+
+## Returns `true` if `text` is a valid 64-character lowercase hexadecimal SHA-256 digest.
+## @param text: Candidate hex digest string.
+## @returns `true` if `text` has length 64 and only `[0-9a-f]`.
+def is_hex64(text: str) -> bool:
+    if text.length() != 64:
+        return false
+    i = 0
+    while i < 64:
+        if _HEX_LOWER.find(text[i : i + 1]) < 0:
+            return false
+        i = i + 1
+    return true
+
+## Returns `true` if single character `ch` is allowed in Kirana package names or cache keys.
+## @param ch: Single-character string.
+## @returns `true` if `ch` is in `[A-Za-z0-9._-]`.
+def is_pkg_char(ch: str) -> bool:
+    return ch.length() == 1 and _PKG_CHARS.find(ch) >= 0
+
+## Compares two ASCII strings lexicographically (`-1` if `a < b`, `0` if equal, `1` if `a > b`).
+## @param a: First string.
+## @param b: Second string.
+## @returns Comparison integer `-1`, `0`, or `1`.
+def cmp_str(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    la = a.length()
+    lb = b.length()
+    lim = la if la < lb else lb
+    i = 0
+    while i < lim:
+        ca = a[i : i + 1]
+        cb = b[i : i + 1]
+        if ca != cb:
+            ia = _ASCII.find(ca)
+            ib = _ASCII.find(cb)
+            if ia != ib:
+                return -1 if ia < ib else 1
+        i = i + 1
+    return -1 if la < lb else 1
+
+## Returns a new list containing `items` converted to strings and sorted lexicographically.
+## @param items: Input list of strings.
+## @returns Sorted list of strings.
+def sort_strings(items: list) -> list:
+    arr = []
+    idx = 0
+    while idx < items.length():
+        arr.append(str(items[idx]))
+        idx = idx + 1
+    n = arr.length()
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n:
+            if cmp_str(arr[j], arr[i]) < 0:
+                tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+            j = j + 1
+        i = i + 1
+    return arr

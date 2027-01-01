@@ -1,0 +1,30 @@
+{
+  "name": "KiranaPkg (kpkg)",
+  "tagline": "Fast, deterministic package manager for KiranaLang tools, libraries, and embedded SDKs.",
+  "version": "0.1.0",
+  "versionGranularity": "minor",
+  "updateLatest": true,
+  "logo": "KPKG",
+  "repoUrl": "https://github.com/rvanveshana/kiranapkg",
+  "baseUrl": "/kiranapkg",
+  "outDir": "site",
+  "sourceDirs": ["src"],
+  "docsDir": "docs",
+  "sidebar": [
+    {
+      "group": "Getting Started",
+      "items": [
+        { "title": "Overview & Quickstart", "slug": "getting-started" },
+        { "title": "Package Sources & URLs", "slug": "sources-and-urls" },
+        { "title": "Scopes, Cache & Lockfile", "slug": "scopes-and-lockfile" }
+      ]
+    },
+    {
+      "group": "Reference",
+      "items": [
+        { "title": "CLI Commands & Diagnostics", "slug": "commands-reference" },
+        { "title": "CI & Private Registries", "slug": "ci-and-private-registries" }
+      ]
+    }
+  ]
+}

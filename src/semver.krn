@@ -1,0 +1,151 @@
+# kirana: language=en
+## kiranapkg.semver — Semantic Versioning Parser, Comparator & Range Matcher.
+##
+## Supports `v`-prefixed or bare versions (`0.7.0`, `v0.6.1`, `1.2.3-rc.1`) and standard
+## ranges (`latest`, `*`, exact, `^`, `~`, `>=`, `>`, `<=`, `<`).
+
+from strutil import starts_with, is_digits, cmp_str
+
+def _parse_int_part(s: str) -> int:
+    if not is_digits(s):
+        return -1
+    return int(s)
+
+## Parses a semantic version string (e.g., `"v0.7.0"` or `"1.2.3-alpha.1"`).
+## @param raw: Version string to parse.
+## @returns Dict with `ok`, `major`, `minor`, `patch`, `pre`, `normalized`, and `raw`.
+def parse_semver(raw: str) -> dict:
+    s = raw.strip()
+    if s.length() == 0:
+        return {"ok": false, "major": 0, "minor": 0, "patch": 0, "pre": "", "normalized": "", "raw": raw}
+    if s[0:1] == "v" or s[0:1] == "V":
+        s = s[1 : s.length()]
+    plus_idx = s.find("+")
+    if plus_idx >= 0:
+        s = s[0:plus_idx]
+    pre = ""
+    dash_idx = s.find("-")
+    if dash_idx >= 0:
+        pre = s[dash_idx + 1 : s.length()]
+        s = s[0:dash_idx]
+    parts = s.split(".")
+    if parts.length() != 3:
+        return {"ok": false, "major": 0, "minor": 0, "patch": 0, "pre": "", "normalized": "", "raw": raw}
+    maj = _parse_int_part(parts[0])
+    min_v = _parse_int_part(parts[1])
+    pat = _parse_int_part(parts[2])
+    if maj < 0 or min_v < 0 or pat < 0:
+        return {"ok": false, "major": 0, "minor": 0, "patch": 0, "pre": "", "normalized": "", "raw": raw}
+    norm = str(maj) + "." + str(min_v) + "." + str(pat)
+    if pre != "":
+        norm = norm + "-" + pre
+    return {
+        "ok": true,
+        "major": maj,
+        "minor": min_v,
+        "patch": pat,
+        "pre": pre,
+        "normalized": norm,
+        "raw": raw
+    }
+
+## Compares two parsed or raw semver strings (`a` vs `b`).
+## @param a: First semver string.
+## @param b: Second semver string.
+## @returns `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+def compare_versions(a: str, b: str) -> int:
+    pa = parse_semver(a)
+    pb = parse_semver(b)
+    if not pa["ok"] or not pb["ok"]:
+        return cmp_str(a, b)
+    if pa["major"] != pb["major"]:
+        return -1 if pa["major"] < pb["major"] else 1
+    if pa["minor"] != pb["minor"]:
+        return -1 if pa["minor"] < pb["minor"] else 1
+    if pa["patch"] != pb["patch"]:
+        return -1 if pa["patch"] < pb["patch"] else 1
+    if pa["pre"] == pb["pre"]:
+        return 0
+    if pa["pre"] == "":
+        return 1
+    if pb["pre"] == "":
+        return -1
+    return cmp_str(pa["pre"], pb["pre"])
+
+## Validates whether `range_spec` is a recognized semver range expression.
+## @param range_spec: Constraint string (e.g., `"^0.6.1"`, `"~0.7.0"`, `">=0.5.0"`, `"latest"`).
+## @returns `true` if syntactically valid.
+def is_valid_range(range_spec: str) -> bool:
+    r = range_spec.strip()
+    if r == "" or r == "latest" or r == "*":
+        return true
+    if starts_with(r, ">=") or starts_with(r, "<="):
+        return parse_semver(r[2 : r.length()])["ok"]
+    if (
+        starts_with(r, "^") or starts_with(r, "~")
+        or starts_with(r, ">") or starts_with(r, "<") or starts_with(r, "=")
+    ):
+        return parse_semver(r[1 : r.length()])["ok"]
+    return parse_semver(r)["ok"]
+
+## Checks whether `version` satisfies `range_spec` (following SemVer 2.0 caret/tilde rules).
+## @param version: Candidate version string (e.g., `"v0.6.2"`).
+## @param range_spec: Version constraint (e.g., `"^0.6.1"`, `"~0.6.0"`, `"latest"`).
+## @returns `true` if `version` matches `range_spec`.
+def satisfies(version: str, range_spec: str) -> bool:
+    pv = parse_semver(version)
+    if not pv["ok"]:
+        return version.strip() == range_spec.strip()
+    r = range_spec.strip()
+    if r == "" or r == "latest" or r == "*":
+        return pv["pre"] == ""
+    if starts_with(r, ">="):
+        return compare_versions(version, r[2 : r.length()]) >= 0
+    if starts_with(r, "<="):
+        return compare_versions(version, r[2 : r.length()]) <= 0
+    if starts_with(r, ">"):
+        return compare_versions(version, r[1 : r.length()]) > 0
+    if starts_with(r, "<"):
+        return compare_versions(version, r[1 : r.length()]) < 0
+    if starts_with(r, "="):
+        return compare_versions(version, r[1 : r.length()]) == 0
+    if starts_with(r, "^"):
+        base_str = r[1 : r.length()]
+        pb = parse_semver(base_str)
+        if not pb["ok"]:
+            return false
+        if compare_versions(version, base_str) < 0:
+            return false
+        if pb["major"] > 0:
+            return pv["major"] == pb["major"]
+        if pb["minor"] > 0:
+            return pv["major"] == 0 and pv["minor"] == pb["minor"]
+        return pv["major"] == 0 and pv["minor"] == 0 and pv["patch"] == pb["patch"]
+    if starts_with(r, "~"):
+        base_str = r[1 : r.length()]
+        pb = parse_semver(base_str)
+        if not pb["ok"]:
+            return false
+        if compare_versions(version, base_str) < 0:
+            return false
+        return pv["major"] == pb["major"] and pv["minor"] == pb["minor"]
+    return compare_versions(version, r) == 0
+
+## Selects the highest semantic version from `tags` that satisfies `range_spec`.
+## @param tags: List of candidate release tag strings (e.g., `["v0.6.0", "v0.6.1"]`).
+## @param range_spec: Version constraint string (default `"latest"`).
+## @returns Best matching tag string, or `""` when no tag satisfies the constraint.
+def pick_best_version(tags: list, range_spec: str = "latest") -> str:
+    best = ""
+    for t in tags:
+        ts = str(t).strip()
+        if satisfies(ts, range_spec):
+            if best == "" or compare_versions(ts, best) > 0:
+                best = ts
+    if best == "" and (range_spec == "latest" or range_spec == "*" or range_spec == ""):
+        for t in tags:
+            ts = str(t).strip()
+            if parse_semver(ts)["ok"]:
+                if best == "" or compare_versions(ts, best) > 0:
+                    best = ts
+    return best

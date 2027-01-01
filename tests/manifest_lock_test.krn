@@ -1,0 +1,100 @@
+# kirana: language=en
+## tests.manifest_lock_test — Unit Tests for Diagnostics, `kirana.json`, and `kirana.lock`.
+
+from kirana.testing import (
+    TestSuite, assert_eq, assert_true, assert_false, assert_contains
+)
+from kirana.files import cwd, path_join, write_text
+from paths import ensure_dir, remove_tree
+from diag import DiagLog, format_summary_line
+from manifest import (
+    init_manifest, load_manifest, save_manifest, set_dependency, remove_dependency
+)
+from lockfile import (
+    load_lockfile, save_lockfile, set_lock_entry, remove_lock_entry, detect_lock_drift
+)
+from cli import parse_cli_args
+
+def _tmp_dir(tag: str) -> str:
+    d = path_join(path_join(cwd(), "_test_tmp"), tag)
+    remove_tree(d)
+    ensure_dir(d)
+    return d
+
+def _test_diagnostics_and_hints():
+    d = DiagLog(true)
+    d.info("Resolving catalog...")
+    d.warn("W_NO_CHECKSUM", "Missing checksum.", "Pin locally.")
+    d.err("E_CHECKSUM", "Hash mismatch.", "Re-run with --force.", "expected=a actual=b")
+    assert_true(d.has_errors())
+    rep = d.to_dict()
+    assert_eq(rep["infos"], 1)
+    assert_eq(rep["warnings"], 1)
+    assert_eq(rep["errors"], 1)
+    assert_eq(rep["items"][2]["hint"], "Re-run with --force.")
+    summary = format_summary_line(d, "Install failed")
+    assert_contains(summary, "FAILED")
+    assert_contains(summary, "1 error(s)")
+
+def _test_manifest_and_lock_drift():
+    d = _tmp_dir("manifest_drift")
+    diag = DiagLog(true)
+    init_res = init_manifest(d, "demo-app", false, diag)
+    assert_true(init_res["ok"])
+    assert_true(init_res["created"])
+
+    man = load_manifest(d, diag, true)
+    assert_true(man["ok"])
+    assert_eq(man["data"]["name"], "demo-app")
+    set_dependency(man["data"], "kiranavec", "^0.6.1", false)
+    set_dependency(man["data"], "kiranareport", "^0.6.1", true)
+    assert_true(save_manifest(d, man["data"], diag))
+
+    lck = load_lockfile(d, diag)
+    assert_true(lck["ok"])
+    drift = detect_lock_drift(man["data"], lck["data"])
+    assert_eq(drift.length(), 2)
+
+    set_lock_entry(lck["data"], "kiranavec", {"version": "v0.6.1", "sha256": "abc"})
+    set_lock_entry(lck["data"], "kiranareport", {"version": "v0.6.1", "sha256": "def"})
+    assert_true(save_lockfile(d, lck["data"], diag))
+    assert_eq(detect_lock_drift(man["data"], lck["data"]).length(), 0)
+
+    assert_true(remove_dependency(man["data"], "kiranareport"))
+    assert_true(remove_lock_entry(lck["data"], "kiranareport"))
+    assert_eq(detect_lock_drift(man["data"], lck["data"]).length(), 0)
+    remove_tree(d)
+
+def _test_malformed_manifest_error():
+    d = _tmp_dir("bad_json")
+    write_text(path_join(d, "kirana.json"), "{ invalid json ")
+    diag = DiagLog(true)
+    res = load_manifest(d, diag, true)
+    assert_false(res["ok"])
+    assert_eq(diag.items[0]["code"], "E_MANIFEST_PARSE")
+    assert_contains(diag.items[0]["hint"], "syntax")
+    remove_tree(d)
+
+def _test_cli_parser_and_hints():
+    ok = parse_cli_args(["add", "kiranalint", "-g", "--json", "--as", "klint"])
+    assert_eq(ok["error"], "")
+    assert_eq(ok["command"], "add")
+    assert_true(ok["global"])
+    assert_true(ok["json"])
+    assert_eq(ok["alias"], "klint")
+    assert_eq(ok["args"][0], "kiranalint")
+
+    bad = parse_cli_args(["add", "--bogus"])
+    assert_contains(bad["error"], "Unknown option")
+    assert_contains(bad["hint"], "--help")
+
+## Runs the manifest, lockfile, diagnostics, and CLI parser test suite.
+def run_tests():
+    s = TestSuite("Manifest, Lockfile & CLI")
+    s.test("structured diagnostics with hints", _test_diagnostics_and_hints)
+    s.test("manifest init, update, lockfile, and drift detection", _test_manifest_and_lock_drift)
+    s.test("malformed kirana.json reports clear error and hint", _test_malformed_manifest_error)
+    s.test("CLI flag parsing and unknown option hint", _test_cli_parser_and_hints)
+    s.finish()
+
+run_tests()

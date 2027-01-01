@@ -1,0 +1,134 @@
+# kirana: language=en
+## tests.archive_installer_test — Real Archive Safety, SHA-256 & End-to-End Local Install Tests.
+
+from kirana.testing import (
+    TestSuite, assert_eq, assert_true, assert_false, assert_contains
+)
+from kirana.files import cwd, path_join, write_text, is_file, is_dir
+from kirana.process import run_cmd
+from paths import ensure_dir, remove_tree, project_deps_dir
+from diag import DiagLog
+from archive import (
+    compute_sha256, parse_sha256sums, is_safe_archive_entry,
+    extract_archive, validate_kirana_package
+)
+from commands import cmd_init, cmd_add, cmd_list, cmd_sync, cmd_remove
+
+def _tmp_dir(tag: str) -> str:
+    d = path_join(path_join(cwd(), "_test_tmp"), tag)
+    remove_tree(d)
+    ensure_dir(d)
+    return d
+
+def _test_zip_slip_guard():
+    assert_true(is_safe_archive_entry("src/main.krn"))
+    assert_true(is_safe_archive_entry("./kirana.json"))
+    assert_false(is_safe_archive_entry("../evil.sh"))
+    assert_false(is_safe_archive_entry("sub/../../escape.txt"))
+    assert_false(is_safe_archive_entry("/etc/passwd"))
+    assert_false(is_safe_archive_entry("C:\\Windows\\system32\\bad.dll"))
+    assert_false(is_safe_archive_entry("~/secret"))
+
+def _test_real_archive_sha256_and_validation():
+    base = _tmp_dir("real_archive")
+    good_src = path_join(base, "good_pkg")
+    ensure_dir(path_join(good_src, "src"))
+    write_text(path_join(good_src, "kirana.json"), '{"name":"demo-lib","version":"1.2.3"}\n')
+    write_text(path_join(good_src, "src/lib.krn"), "def greet():\n    return 'hi'\n")
+
+    arc_path = path_join(base, "demo-lib.tar.gz")
+    pack = run_cmd(["tar", "-czf", arc_path, "-C", base, "good_pkg"], 15000)
+    assert_true(pack["ok"], "tar pack failed: " + str(pack["stderr"]))
+
+    h = compute_sha256(arc_path)
+    assert_true(h["ok"], h["error"])
+    assert_eq(h["sha256"].length(), 64)
+
+    sums = h["sha256"] + "  demo-lib.tar.gz\n"
+    assert_eq(parse_sha256sums(sums, "demo-lib.tar.gz"), h["sha256"])
+    assert_eq(parse_sha256sums(sums, "other.tar.gz"), "")
+
+    ext_dir = path_join(base, "extracted")
+    ex = extract_archive(arc_path, ext_dir)
+    assert_true(ex["ok"], ex["error"])
+    val = validate_kirana_package(ex["root_dir"], "")
+    assert_true(val["ok"], val["reason"])
+    assert_eq(val["inferred_name"], "demo-lib")
+    assert_eq(val["inferred_version"], "1.2.3")
+    assert_eq(val["detected_kind"], "library")
+
+    # Non-Kirana directory must be cleanly rejected.
+    bad_src = path_join(base, "not_kirana")
+    ensure_dir(bad_src)
+    write_text(path_join(bad_src, "readme.txt"), "just plain text")
+    bad_val = validate_kirana_package(bad_src, "")
+    assert_false(bad_val["ok"])
+    assert_contains(bad_val["reason"], "kirana.json")
+    remove_tree(base)
+
+def _test_end_to_end_path_install_sync_remove():
+    base = _tmp_dir("e2e_local")
+    lib_dir = path_join(base, "my-math-lib")
+    ensure_dir(path_join(lib_dir, "src"))
+    write_text(path_join(lib_dir, "kirana.json"), '{"name":"my-math","version":"0.2.0"}\n')
+    write_text(path_join(lib_dir, "src/math.krn"), "def add2(a, b):\n    return a + b\n")
+
+    app_dir = path_join(base, "my-app")
+    ensure_dir(app_dir)
+
+    d1 = DiagLog(true)
+    init_r = cmd_init({
+        "args": ["my-app"], "dir": app_dir, "force": false, "json": true
+    }, d1)
+    assert_true(init_r["ok"])
+
+    d2 = DiagLog(true)
+    add_r = cmd_add({
+        "args": ["path:" + lib_dir], "dir": app_dir, "global": false,
+        "dev": false, "alias": "", "json": true, "offline": true, "force": false
+    }, d2)
+    assert_true(add_r["ok"])
+    assert_eq(add_r["data"]["name"], "my-math")
+    assert_true(is_file(path_join(path_join(project_deps_dir(app_dir, false), "my-math"), "kirana.json")))
+    assert_true(is_file(path_join(app_dir, "kirana.lock")))
+
+    d3 = DiagLog(true)
+    lst = cmd_list({"args": [], "dir": app_dir, "global": false, "json": true}, d3)
+    assert_true(lst["ok"])
+    assert_true(lst["data"]["project"].contains("my-math"))
+
+    # Remove installed copy and verify `kpkg sync` restores it cleanly!
+    remove_tree(path_join(project_deps_dir(app_dir, false), "my-math"))
+    assert_false(is_dir(path_join(project_deps_dir(app_dir, false), "my-math")))
+    d4 = DiagLog(true)
+    syn = cmd_sync({
+        "args": [], "dir": app_dir, "json": true, "offline": true, "force": false
+    }, d4, false)
+    assert_true(syn["ok"])
+    assert_true(is_file(path_join(path_join(project_deps_dir(app_dir, false), "my-math"), "src/math.krn")))
+
+    # Unknown package must return E_UNKNOWN_PACKAGE + 'Did you mean' hint!
+    d5 = DiagLog(true)
+    unk = cmd_add({
+        "args": ["kirnalint"], "dir": app_dir, "global": false,
+        "dev": false, "alias": "", "json": true, "offline": true, "force": false
+    }, d5)
+    assert_false(unk["ok"])
+    assert_eq(d5.items[0]["code"], "E_UNKNOWN_PACKAGE")
+    assert_contains(d5.items[0]["hint"], "kiranalint")
+
+    d6 = DiagLog(true)
+    rem = cmd_remove({"args": ["my-math"], "dir": app_dir, "global": false, "json": true}, d6)
+    assert_true(rem["ok"])
+    assert_false(is_dir(path_join(project_deps_dir(app_dir, false), "my-math")))
+    remove_tree(base)
+
+## Runs the real archive, SHA-256, and end-to-end installer test suite.
+def run_tests():
+    s = TestSuite("Archive & End-to-End Installer")
+    s.test("block path traversal / zip-slip entries", _test_zip_slip_guard)
+    s.test("real tar.gz SHA-256, extraction, and package validation", _test_real_archive_sha256_and_validation)
+    s.test("end-to-end init, add path, list, sync, typo error, and remove", _test_end_to_end_path_install_sync_remove)
+    s.finish()
+
+run_tests()

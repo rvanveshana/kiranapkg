@@ -1,0 +1,212 @@
+# kirana: language=en
+## kiranapkg.manifest — Project `kirana.json` Reader, Pretty Formatter & Writer.
+##
+## Reads, validates, updates, and initializes `kirana.json` while preserving all existing
+## fields (`paths`, `embedded`, `registries`, custom metadata) and formatting deterministically.
+
+from kirana.files import exists, read_text, write_text, path_join, basename, abs_path
+from kirana.json import decode as json_decode, encode as json_encode
+
+def _indent_str(level: int) -> str:
+    out = ""
+    i = 0
+    while i < level:
+        out = out + "  "
+        i = i + 1
+    return out
+
+## Serializes a Kirana value into 2-space-indented RFC 8259 JSON (zero recursion).
+## @param val: Value (`dict`, `list`, `str`, `int`, `float`, `bool`, or `none`).
+## @param level: Starting indentation depth (typically `0`).
+## @returns Pretty-printed JSON string.
+def format_json_pretty(val, level: int) -> str:
+    raw = json_encode(val)
+    n = raw.length()
+    parts = []
+    depth = level
+    in_str = false
+    esc = false
+    i = 0
+    while i < n:
+        ch = raw[i : i + 1]
+        if in_str:
+            parts.append(ch)
+            if esc:
+                esc = false
+            elif ch == "\\":
+                esc = true
+            elif ch == "\"":
+                in_str = false
+        elif ch == "\"":
+            in_str = true
+            parts.append(ch)
+        elif ch == "{" or ch == "[":
+            nxt = raw[i + 1 : i + 2] if i + 1 < n else ""
+            if (ch == "{" and nxt == "}") or (ch == "[" and nxt == "]"):
+                parts.append(ch + nxt)
+                i = i + 1
+            else:
+                depth = depth + 1
+                parts.append(ch + "\n" + _indent_str(depth))
+        elif ch == "}" or ch == "]":
+            depth = depth - 1
+            if depth < 0:
+                depth = 0
+            parts.append("\n" + _indent_str(depth) + ch)
+        elif ch == ",":
+            parts.append(",\n" + _indent_str(depth))
+        elif ch == ":":
+            parts.append(": ")
+        elif ch != " " and ch != "\n" and ch != "\r" and ch != "\t":
+            parts.append(ch)
+        i = i + 1
+    return "".join(parts)
+
+## Returns the path to `kirana.json` inside `project_dir`.
+## @param project_dir: Project root directory.
+## @returns Full path to `kirana.json`.
+def manifest_path(project_dir: str) -> str:
+    return path_join(project_dir, "kirana.json")
+
+## Loads and parses `kirana.json` from `project_dir`, reporting clear diagnostics if invalid.
+## @param project_dir: Project root directory.
+## @param diag: `DiagLog` instance for error reporting.
+## @param required: When `true`, emits `E_NO_MANIFEST` if `kirana.json` does not exist.
+## @returns Dict with `ok`, `exists`, `path`, and `data`.
+def load_manifest(project_dir: str, diag, required: bool = false) -> dict:
+    p = manifest_path(project_dir)
+    if not exists(p):
+        if required:
+            diag.err(
+                "E_NO_MANIFEST",
+                "No kirana.json found in '" + project_dir + "'.",
+                "Run 'kpkg init' to create a Kirana project manifest, or pass '-g' to install globally."
+            )
+            return {"ok": false, "exists": false, "path": p, "data": {}}
+        return {"ok": true, "exists": false, "path": p, "data": {}}
+    raw = ""
+    try:
+        raw = read_text(p)
+    except err:
+        diag.err(
+            "E_MANIFEST_READ",
+            "Could not read '" + p + "'.",
+            "Check file permissions on kirana.json.",
+            str(err)
+        )
+        return {"ok": false, "exists": true, "path": p, "data": {}}
+    try:
+        parsed = json_decode(raw)
+        if type(parsed) != "dict":
+            diag.err(
+                "E_MANIFEST_FORMAT",
+                "kirana.json root must be a JSON object ({ ... }).",
+                "Fix the root JSON type in " + p + "."
+            )
+            return {"ok": false, "exists": true, "path": p, "data": {}}
+        return {"ok": true, "exists": true, "path": p, "data": parsed}
+    except err:
+        diag.err(
+            "E_MANIFEST_PARSE",
+            "Malformed JSON in '" + p + "'.",
+            "Check for trailing commas, missing quotes, or syntax errors in kirana.json.",
+            str(err)
+        )
+        return {"ok": false, "exists": true, "path": p, "data": {}}
+
+## Writes `data` back to `kirana.json` in `project_dir` with deterministic pretty formatting.
+## @param project_dir: Project root directory.
+## @param data: Manifest dictionary to serialize.
+## @param diag: `DiagLog` instance for write errors.
+## @returns `true` on success, `false` otherwise.
+def save_manifest(project_dir: str, data: dict, diag) -> bool:
+    p = manifest_path(project_dir)
+    try:
+        write_text(p, format_json_pretty(data, 0) + "\n")
+        return true
+    except err:
+        diag.err(
+            "E_MANIFEST_WRITE",
+            "Failed to write '" + p + "'.",
+            "Verify the directory is writable and kirana.json is not locked.",
+            str(err)
+        )
+        return false
+
+## Creates a clean starter `kirana.json` in `project_dir`.
+## @param project_dir: Target project directory.
+## @param proj_name: Optional project name (defaults to directory basename).
+## @param force: When `true`, overwrites an existing `kirana.json`.
+## @param diag: `DiagLog` instance.
+## @returns Dict with `ok`, `path`, and `name`.
+def init_manifest(project_dir: str, proj_name: str, force: bool, diag) -> dict:
+    p = manifest_path(project_dir)
+    if exists(p) and not force:
+        diag.warn(
+            "W_MANIFEST_EXISTS",
+            "kirana.json already exists at '" + p + "'.",
+            "Pass --force to overwrite it, or edit kirana.json directly."
+        )
+        return {"ok": true, "path": p, "name": proj_name, "created": false}
+    name = proj_name.strip()
+    if name == "":
+        name = basename(abs_path(project_dir))
+    if name == "" or name == ".":
+        name = "kirana-app"
+    starter = {
+        "name": name,
+        "version": "0.1.0",
+        "description": "KiranaLang project.",
+        "entry": "src/main.krn",
+        "paths": {
+            "src": "src",
+            "tests": "tests",
+            "deps": ".kirana/deps",
+            "devDeps": ".kirana/dev_deps"
+        },
+        "dependencies": {},
+        "devDependencies": {}
+    }
+    if not save_manifest(project_dir, starter, diag):
+        return {"ok": false, "path": p, "name": name, "created": false}
+    diag.info("Created kirana.json for project '" + name + "'.", "Add packages with: kpkg add kiranavec")
+    return {"ok": true, "path": p, "name": name, "created": true}
+
+## Extracts the list of custom registry URLs declared in `manifest_data`.
+## @param manifest_data: Parsed `kirana.json` dictionary.
+## @returns List of registry URL strings.
+def get_registries(manifest_data: dict) -> list:
+    regs = manifest_data.get("registries")
+    if type(regs) == "list":
+        return regs
+    return []
+
+## Records or updates a dependency entry in `manifest_data` (`dependencies` or `devDependencies`).
+## @param manifest_data: Mutable parsed `kirana.json` dict.
+## @param pkg_name: Package name key.
+## @param spec_value: Version range or URL specifier string.
+## @param is_dev: When `true`, writes to `devDependencies`; otherwise `dependencies`.
+def set_dependency(manifest_data: dict, pkg_name: str, spec_value: str, is_dev: bool):
+    section = "devDependencies" if is_dev else "dependencies"
+    deps = manifest_data.get(section)
+    if deps is none or type(deps) != "dict":
+        deps = {}
+        manifest_data[section] = deps
+    deps[pkg_name] = spec_value
+
+## Removes `pkg_name` from `dependencies` and/or `devDependencies` in `manifest_data`.
+## @param manifest_data: Mutable parsed `kirana.json` dict.
+## @param pkg_name: Package name to remove.
+## @returns `true` if the package was found and removed.
+def remove_dependency(manifest_data: dict, pkg_name: str) -> bool:
+    removed = false
+    for sec in ["dependencies", "devDependencies"]:
+        deps = manifest_data.get(sec)
+        if type(deps) == "dict" and deps.contains(pkg_name):
+            fresh = {}
+            for item in deps.items():
+                if str(item[0]) != pkg_name:
+                    fresh[str(item[0])] = item[1]
+            manifest_data[sec] = fresh
+            removed = true
+    return removed

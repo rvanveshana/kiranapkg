@@ -1,0 +1,298 @@
+# kirana: language=en
+## kiranapkg.registry — Official Ecosystem Catalog, Custom Registries & Release Asset Resolution.
+##
+## Resolves official KiranaLang packages (`kiranaui`, `kiranadb`, `kiranalint`, `kirana-embedded`,
+## etc.), optional private registries (`kirana.json` `"registries"` or `KPKG_REGISTRY_URL`),
+## and GitHub Release downloads with OS/architecture asset selection and `SHA256SUMS.txt` lookup.
+
+from kirana.http import get as http_get
+from kirana.sys import platform, arch
+from kirana.files import env_get
+from semver import pick_best_version
+from strutil import starts_with, ends_with
+
+## Returns the built-in curated catalog of official KiranaLang ecosystem packages.
+## @returns Dictionary mapping package name to metadata (`repo`, `kind`, `scope`, `asset_kind`, `bin`, `desc`, `docs`).
+def official_catalog() -> dict:
+    return {
+        "kiranalang": {
+            "name": "kiranalang", "repo": "rvanveshana/kiranalang", "kind": "runtime",
+            "default_scope": "global", "asset_kind": "toolchain", "bin": "kirana",
+            "desc": "KiranaLang core compiler, VM, native AOT, WASM, embedded & LSP toolchain.",
+            "docs": "https://rvanveshana.github.io/kiranalang/"
+        },
+        "kiranapkg": {
+            "name": "kiranapkg", "repo": "rvanveshana/kiranapkg", "kind": "tool",
+            "default_scope": "global", "asset_kind": "platform", "bin": "kpkg",
+            "desc": "Official KiranaLang package manager (kpkg) for tools, libs, and SDKs.",
+            "docs": "https://rvanveshana.github.io/kiranapkg/latest/"
+        },
+        "kiranalint": {
+            "name": "kiranalint", "repo": "rvanveshana/kiranalint", "kind": "tool",
+            "default_scope": "global", "asset_kind": "platform", "bin": "kiranalint",
+            "desc": "KEP-001 style and KEP-002 KDoc static analyzer and linter.",
+            "docs": "https://rvanveshana.github.io/kiranalint/latest/"
+        },
+        "kiranadoc": {
+            "name": "kiranadoc", "repo": "rvanveshana/kiranadoc", "kind": "tool",
+            "default_scope": "global", "asset_kind": "platform", "bin": "kiranadoc",
+            "desc": "Fast static documentation generator for KiranaLang projects and APIs.",
+            "docs": "https://rvanveshana.github.io/kiranadoc/latest/"
+        },
+        "kiranareport": {
+            "name": "kiranareport", "repo": "rvanveshana/kiranareport", "kind": "tool",
+            "default_scope": "global", "asset_kind": "platform", "bin": "kiranareport",
+            "desc": "HTML, canonical JSON, and JUnit XML test report generator.",
+            "docs": "https://rvanveshana.github.io/kiranareport/latest/"
+        },
+        "kirana-embedded": {
+            "name": "kirana-embedded", "repo": "rvanveshana/kirana-embedded", "kind": "sdk",
+            "default_scope": "global", "asset_kind": "sdk", "bin": "",
+            "desc": "Bare-metal MCU board maps, pin catalogs, HAL, drivers, and RTOS stacks.",
+            "docs": "https://rvanveshana.github.io/kirana-embedded/latest/"
+        },
+        "kiranaui": {
+            "name": "kiranaui", "repo": "rvanveshana/kiranaui", "kind": "native-library",
+            "default_scope": "project", "asset_kind": "platform", "bin": "",
+            "desc": "Native reactive GPU desktop UI library for KiranaLang.",
+            "docs": "https://rvanveshana.github.io/kiranaui/latest/"
+        },
+        "kiranadb": {
+            "name": "kiranadb", "repo": "rvanveshana/kiranadb", "kind": "native-library",
+            "default_scope": "project", "asset_kind": "platform", "bin": "",
+            "desc": "Async SQLite ORM and LRU BlobCache library for KiranaLang.",
+            "docs": "https://rvanveshana.github.io/kiranadb/latest/"
+        },
+        "kiranaimg": {
+            "name": "kiranaimg", "repo": "rvanveshana/kiranaimg", "kind": "native-library",
+            "default_scope": "project", "asset_kind": "platform", "bin": "",
+            "desc": "RAW/EXIF decoding, color grading, and AI tensor image pipeline.",
+            "docs": "https://rvanveshana.github.io/kiranaimg/latest/"
+        },
+        "kiranaonnx": {
+            "name": "kiranaonnx", "repo": "rvanveshana/kiranaonnx", "kind": "native-library",
+            "default_scope": "project", "asset_kind": "platform", "bin": "",
+            "desc": "Local GPU/CPU ONNX inference bridge and ModelHub for KiranaLang.",
+            "docs": "https://rvanveshana.github.io/kiranaonnx/latest/"
+        },
+        "kiranavec": {
+            "name": "kiranavec", "repo": "rvanveshana/kiranavec", "kind": "library",
+            "default_scope": "project", "asset_kind": "pkg", "bin": "",
+            "desc": "Pure-Kirana vector similarity search, pHash, and temporal clustering.",
+            "docs": "https://rvanveshana.github.io/kiranavec/latest/"
+        }
+    }
+
+def _build_github_headers() -> dict:
+    hdrs = {
+        "User-Agent": "kpkg/0.1.0",
+        "Accept": "application/vnd.github+json"
+    }
+    tok = env_get("GITHUB_TOKEN")
+    if tok is none or str(tok).strip() == "":
+        tok = env_get("GH_TOKEN")
+    if tok != none and str(tok).strip() != "":
+        hdrs["Authorization"] = "Bearer " + str(tok).strip()
+    return hdrs
+
+## Loads the merged package catalog from the official registry plus any custom registry URLs.
+## @param extra_urls: List of custom registry JSON URLs from `kirana.json`.
+## @param diag: `DiagLog` instance for reporting unreachable custom registries.
+## @param offline: When `true`, skips remote custom registry fetches.
+## @returns Merged catalog dictionary keyed by package name.
+def load_catalog(extra_urls: list, diag, offline: bool = false) -> dict:
+    cat = official_catalog()
+    urls = []
+    for u in extra_urls:
+        us = str(u).strip()
+        if us != "":
+            urls.append(us)
+    env_url = env_get("KPKG_REGISTRY_URL")
+    if env_url != none and str(env_url).strip() != "":
+        urls.append(str(env_url).strip())
+    if offline or urls.length() == 0:
+        return cat
+    for reg_url in urls:
+        if not starts_with(reg_url, "https://"):
+            diag.warn(
+                "W_INSECURE_REGISTRY",
+                "Skipping non-HTTPS custom registry URL: " + reg_url,
+                "Custom registries must use 'https://' to prevent tampering."
+            )
+            continue
+        try:
+            resp = http_get(reg_url, headers={"User-Agent": "kpkg/0.1.0"}, timeout=10000)
+            if not resp.ok:
+                diag.warn(
+                    "W_REGISTRY_HTTP",
+                    "Custom registry returned HTTP " + str(resp.status) + ": " + reg_url,
+                    "Verify the URL in kirana.json 'registries' or KPKG_REGISTRY_URL."
+                )
+            else:
+                parsed = resp.json()
+                pkgs = parsed.get("packages") if type(parsed) == "dict" else none
+                if pkgs != none and type(pkgs) == "dict":
+                    for item in pkgs.items():
+                        cat[str(item[0])] = item[1]
+        except err:
+            diag.warn(
+                "W_REGISTRY_UNREACHABLE",
+                "Could not reach custom registry: " + reg_url,
+                "Check network connectivity or pass --offline to use cached packages.",
+                str(err)
+            )
+    return cat
+
+## Filters the package catalog by substring query against name, kind, and description.
+## @param catalog: Catalog dictionary from `load_catalog()`.
+## @param query: Search keyword (empty string returns all packages).
+## @returns List of matching package entry dicts.
+def search_catalog(catalog: dict, query: str) -> list:
+    q = query.strip().lower()
+    out = []
+    for item in catalog.items():
+        entry = item[1]
+        hay = (
+            str(entry.get("name")).lower() + " "
+            + str(entry.get("kind")).lower() + " "
+            + str(entry.get("desc")).lower()
+        )
+        if q == "" or hay.find(q) >= 0:
+            out.append(entry)
+    return out
+
+def _target_suffixes() -> list:
+    p = platform()
+    a = arch()
+    out = []
+    if p == "windows":
+        out.append("windows-" + a + ".zip")
+        out.append("windows-x86_64.zip")
+        out.append("win-" + a + ".zip")
+    elif p == "linux":
+        out.append("linux-" + a + ".tar.gz")
+        out.append("linux-x86_64.tar.gz")
+    elif p == "macos":
+        out.append("macos-" + a + ".tar.gz")
+        out.append("darwin-" + a + ".tar.gz")
+    return out
+
+def _pick_release_asset(release: dict, asset_kind: str) -> dict:
+    assets = release.get("assets")
+    if assets is none:
+        assets = []
+    sha_url = ""
+    for a in assets:
+        aname = str(a.get("name"))
+        if aname == "SHA256SUMS.txt" or aname.lower() == "sha256sums.txt":
+            sha_url = str(a.get("browser_download_url"))
+    if asset_kind == "sdk":
+        pref = ".zip" if platform() == "windows" else ".tar.gz"
+        for a in assets:
+            aname = str(a.get("name"))
+            if aname.find("sdk") >= 0 and ends_with(aname, pref):
+                return {"name": aname, "url": str(a.get("browser_download_url")), "sha_url": sha_url}
+        for a in assets:
+            aname = str(a.get("name"))
+            if ends_with(aname, ".tar.gz") or ends_with(aname, ".zip"):
+                return {"name": aname, "url": str(a.get("browser_download_url")), "sha_url": sha_url}
+    if asset_kind == "pkg":
+        for a in assets:
+            aname = str(a.get("name"))
+            if aname.find("kirana-pkg") >= 0 and (ends_with(aname, ".tar.gz") or ends_with(aname, ".zip")):
+                return {"name": aname, "url": str(a.get("browser_download_url")), "sha_url": sha_url}
+    suffixes = _target_suffixes()
+    for suf in suffixes:
+        for a in assets:
+            aname = str(a.get("name")).lower()
+            if ends_with(aname, suf):
+                return {"name": str(a.get("name")), "url": str(a.get("browser_download_url")), "sha_url": sha_url}
+    for a in assets:
+        aname = str(a.get("name")).lower()
+        if ends_with(aname, ".tar.gz") or ends_with(aname, ".tgz") or ends_with(aname, ".zip"):
+            return {"name": str(a.get("name")), "url": str(a.get("browser_download_url")), "sha_url": sha_url}
+    tarball = release.get("tarball_url")
+    if tarball != none and str(tarball) != "":
+        tag = str(release.get("tag_name"))
+        return {"name": "source-" + tag + ".tar.gz", "url": str(tarball), "sha_url": sha_url}
+    return {"name": "", "url": "", "sha_url": sha_url}
+
+## Queries GitHub Releases for `repo` (`owner/name`) and resolves the best tag and asset for `ver_range`.
+## @param repo: GitHub repository slug (`"owner/repo"`).
+## @param ver_range: Version constraint (`"latest"`, `"^0.6.1"`, `"v0.7.0"`, etc.).
+## @param asset_kind: Expected release layout (`"platform"`, `"pkg"`, `"sdk"`, `"toolchain"`).
+## @param diag: `DiagLog` instance for detailed network/rate-limit diagnostics.
+## @returns Dict with `ok`, `tag`, `asset_name`, `download_url`, `sha_url`, and `available_tags`.
+def resolve_github_release(repo: str, ver_range: str, asset_kind: str, diag) -> dict:
+    api_url = "https://api.github.com/repos/" + repo + "/releases?per_page=30"
+    hdrs = _build_github_headers()
+    try:
+        resp = http_get(api_url, headers=hdrs, timeout=15000)
+    except err:
+        diag.err(
+            "E_NETWORK",
+            "Could not connect to GitHub API while resolving '" + repo + "'.",
+            "Check your internet connection, proxy settings, or retry with --offline if already cached.",
+            str(err)
+        )
+        return {"ok": false}
+    if resp.status == 404:
+        diag.err(
+            "E_REPO_NOT_FOUND",
+            "GitHub repository '" + repo + "' was not found or has no public access.",
+            "Verify the owner/repo spelling, or set GITHUB_TOKEN if this is a private repository."
+        )
+        return {"ok": false}
+    if resp.status == 403 or resp.status == 429:
+        diag.err(
+            "E_RATE_LIMIT",
+            "GitHub API rate limit reached (HTTP " + str(resp.status) + ") while querying '" + repo + "'.",
+            "Set environment variable GITHUB_TOKEN (or GH_TOKEN) to increase the limit from 60 to 5,000 req/hr."
+        )
+        return {"ok": false}
+    if not resp.ok:
+        diag.err(
+            "E_HTTP_STATUS",
+            "GitHub API returned unexpected HTTP " + str(resp.status) + " for '" + repo + "'.",
+            "Retry in a moment or inspect https://github.com/" + repo + "/releases directly."
+        )
+        return {"ok": false}
+    releases = resp.json()
+    if type(releases) != "list" or releases.length() == 0:
+        diag.err(
+            "E_NO_RELEASES",
+            "Repository '" + repo + "' has no published GitHub releases yet.",
+            "Install directly from Git instead: kpkg add git+https://github.com/" + repo + ".git"
+        )
+        return {"ok": false}
+    tags = []
+    by_tag = {}
+    for rel in releases:
+        if rel.get("draft") == true:
+            continue
+        t = str(rel.get("tag_name"))
+        tags.append(t)
+        by_tag[t] = rel
+    chosen = pick_best_version(tags, ver_range)
+    if chosen == "":
+        avail = ", ".join(tags)
+        diag.err(
+            "E_VERSION_NOT_FOUND",
+            "No release of '" + repo + "' matches version range '" + ver_range + "'.",
+            "Available release tags: " + avail
+        )
+        return {"ok": false}
+    picked = _pick_release_asset(by_tag[chosen], asset_kind)
+    if picked["url"] == "":
+        rel_msg = "Release '" + chosen + "' of '" + repo + "' has no archive for " + platform() + "/" + arch() + "."
+        rel_hint = "Check https://github.com/" + repo + "/releases/tag/" + chosen + " or use git+https://..."
+        diag.err("E_NO_ASSET", rel_msg, rel_hint)
+        return {"ok": false}
+    return {
+        "ok": true,
+        "tag": chosen,
+        "asset_name": picked["name"],
+        "download_url": picked["url"],
+        "sha_url": picked["sha_url"],
+        "available_tags": tags
+    }

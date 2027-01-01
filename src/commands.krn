@@ -1,0 +1,436 @@
+# kirana: language=en
+## kiranapkg.commands — High-Level Implementation of All `kpkg` Subcommands.
+##
+## Every command returns a consistent result dictionary `{ok, command, data, diagnostics}`
+## so terminal formatting and `--json` mode share one clean code path.
+
+from kirana.sys import platform, arch
+from kirana.files import exists, is_dir, is_file, list_dir, path_join, file_size
+from paths import (
+    kpkg_home, cache_dir, global_dir, bin_dir, project_deps_dir,
+    remove_tree, is_dir_in_path, run_os_cmd
+)
+from sources import parse_source_spec
+from registry import load_catalog, search_catalog
+from manifest import (
+    load_manifest, save_manifest, init_manifest, get_registries,
+    set_dependency, remove_dependency
+)
+from lockfile import (
+    load_lockfile, save_lockfile, set_lock_entry, remove_lock_entry, detect_lock_drift
+)
+from installer import install_package, load_global_index, save_global_index
+from strutil import starts_with
+
+## Current KiranaPkg CLI version string.
+def kpkg_version() -> str:
+    return "0.1.0"
+
+def _make_result(cmd: str, ok: bool, data: dict, diag) -> dict:
+    return {
+        "ok": ok and not diag.has_errors(),
+        "command": cmd,
+        "version": kpkg_version(),
+        "data": data,
+        "diagnostics": diag.to_dict()
+    }
+
+## Executes `kpkg init [name]` to create a starter `kirana.json`.
+## @param opts: Parsed CLI options dict.
+## @param diag: `DiagLog` instance.
+## @returns Structured command result dict.
+def cmd_init(opts: dict, diag) -> dict:
+    args = opts["args"]
+    proj_name = str(args[0]) if args.length() >= 1 else ""
+    res = init_manifest(str(opts["dir"]), proj_name, opts["force"], diag)
+    return _make_result("init", res["ok"], res, diag)
+
+## Executes `kpkg search [query]` across the official catalog and configured custom registries.
+## @param opts: Parsed CLI options dict.
+## @param diag: `DiagLog` instance.
+## @returns Structured command result dict containing matching `packages`.
+def cmd_search(opts: dict, diag) -> dict:
+    man = load_manifest(str(opts["dir"]), diag, false)
+    regs = get_registries(man["data"]) if man["ok"] else []
+    cat = load_catalog(regs, diag, opts["offline"])
+    query = str(opts["args"][0]) if opts["args"].length() >= 1 else ""
+    matches = search_catalog(cat, query)
+    if not opts["json"]:
+        if matches.length() == 0:
+            diag.warn(
+                "W_NO_MATCHES",
+                "No registry packages matched '" + query + "'.",
+                "Run 'kpkg search' to list official packages, or install directly via 'kpkg add github:owner/repo'."
+            )
+        else:
+            print("KiranaLang Package Catalog (" + str(matches.length()) + " package(s)):")
+            for m in matches:
+                print(
+                    "  " + str(m["name"]) + "  [" + str(m["kind"]) + ", default="
+                    + str(m["default_scope"]) + "]"
+                )
+                print("    " + str(m["desc"]))
+    return _make_result("search", true, {"query": query, "packages": matches}, diag)
+
+## Executes `kpkg add <spec>` to install a package into project or global scope.
+## @param opts: Parsed CLI options dict.
+## @param diag: `DiagLog` instance.
+## @returns Structured command result dict.
+def cmd_add(opts: dict, diag) -> dict:
+    if opts["args"].length() == 0:
+        diag.err(
+            "E_MISSING_ARG",
+            "Missing package specifier for 'kpkg add'.",
+            "Example: kpkg add kiranalint -g  |  kpkg add kiranavec  |  kpkg add github:owner/repo@v1.0.0"
+        )
+        return _make_result("add", false, {}, diag)
+    raw_spec = str(opts["args"][0])
+    alias = str(opts["alias"])
+    spec = parse_source_spec(raw_spec, alias)
+    if not spec["ok"]:
+        diag.err(spec["code"], spec["error"], spec["hint"])
+        return _make_result("add", false, {}, diag)
+
+    proj_dir = str(opts["dir"])
+    man = load_manifest(proj_dir, diag, false)
+    if not man["ok"]:
+        return _make_result("add", false, {}, diag)
+    regs = get_registries(man["data"])
+    cat = load_catalog(regs, diag, opts["offline"])
+
+    # Decide scope: explicit -g -> global; explicit -D -> project; registry default or project.
+    scope = "project"
+    if opts["global"]:
+        scope = "global"
+    elif opts["dev"]:
+        scope = "project"
+    elif spec["kind"] == "registry" and cat.contains(str(spec["registry_name"])):
+        entry = cat[str(spec["registry_name"])]
+        if str(entry.get("default_scope")) == "global" and not man["exists"]:
+            scope = "global"
+            diag.info("No kirana.json in current directory; installing tool '" + spec["name"] + "' globally.")
+
+    if scope == "project" and not man["exists"]:
+        diag.err(
+            "E_NO_MANIFEST",
+            "Cannot install project dependency without kirana.json in '" + proj_dir + "'.",
+            "Run 'kpkg init' first to initialize this project, or pass '-g' to install globally."
+        )
+        return _make_result("add", false, {}, diag)
+
+    inst_opts = {
+        "scope": scope,
+        "project_dir": proj_dir,
+        "is_dev": opts["dev"],
+        "offline": opts["offline"],
+        "force": opts["force"],
+        "alias_forced": alias != "",
+        "pinned_sha": ""
+    }
+    res = install_package(spec, cat, inst_opts, diag)
+    if not res["ok"]:
+        return _make_result("add", false, {}, diag)
+
+    if scope == "project":
+        dep_val = spec["raw"]
+        if spec["kind"] == "registry":
+            if spec["version_range"] == "latest":
+                dep_val = "^" + res["version"].replace("v", "")
+            else:
+                dep_val = spec["version_range"]
+        set_dependency(man["data"], res["name"], dep_val, opts["dev"])
+        save_manifest(proj_dir, man["data"], diag)
+        lck = load_lockfile(proj_dir, diag)
+        if lck["ok"]:
+            set_lock_entry(lck["data"], res["name"], {
+                "version": res["version"],
+                "kind": res["kind"],
+                "scope": "dev" if opts["dev"] else "project",
+                "source": res["source"],
+                "resolved": res["resolved"],
+                "asset": res["asset"],
+                "sha256": res["sha256"]
+            })
+            save_lockfile(proj_dir, lck["data"], diag)
+    return _make_result("add", true, res, diag)
+
+## Executes `kpkg sync` (or `kpkg update`) to reconcile project dependencies from `kirana.json`.
+## @param opts: Parsed CLI options dict.
+## @param diag: `DiagLog` instance.
+## @param is_update: When `true`, resolves latest matching versions instead of honoring pinned digests.
+## @returns Structured command result dict.
+def cmd_sync(opts: dict, diag, is_update: bool = false) -> dict:
+    proj_dir = str(opts["dir"])
+    man = load_manifest(proj_dir, diag, true)
+    if not man["ok"]:
+        return _make_result("update" if is_update else "sync", false, {}, diag)
+    lck = load_lockfile(proj_dir, diag)
+    if not lck["ok"]:
+        return _make_result("update" if is_update else "sync", false, {}, diag)
+    cat = load_catalog(get_registries(man["data"]), diag, opts["offline"])
+    installed = []
+    for sec in ["dependencies", "devDependencies"]:
+        is_dev = sec == "devDependencies"
+        deps = man["data"].get(sec)
+        if type(deps) != "dict":
+            continue
+        for item in deps.items():
+            pkg_name = str(item[0])
+            spec_str = str(item[1]).strip()
+            full_spec = spec_str
+            is_direct = (
+                starts_with(spec_str, "github:")
+                or starts_with(spec_str, "git+")
+                or starts_with(spec_str, "https://")
+                or starts_with(spec_str, "path:")
+            )
+            if not is_direct:
+                full_spec = pkg_name + "@" + spec_str
+            parsed = parse_source_spec(full_spec, pkg_name)
+            if not parsed["ok"]:
+                diag.err(parsed["code"], parsed["error"], parsed["hint"])
+                continue
+            pinned = ""
+            if not is_update:
+                prev = lck["data"]["packages"].get(pkg_name)
+                if type(prev) == "dict" and prev.get("sha256") != none:
+                    ps = str(prev.get("sha256"))
+                    if ps != "local-path" and ps.length() == 64:
+                        pinned = ps
+            res = install_package(parsed, cat, {
+                "scope": "project",
+                "project_dir": proj_dir,
+                "is_dev": is_dev,
+                "offline": opts["offline"],
+                "force": is_update or opts["force"],
+                "alias_forced": true,
+                "pinned_sha": pinned
+            }, diag)
+            if res["ok"]:
+                installed.append(res)
+                set_lock_entry(lck["data"], pkg_name, {
+                    "version": res["version"],
+                    "kind": res["kind"],
+                    "scope": "dev" if is_dev else "project",
+                    "source": res["source"],
+                    "resolved": res["resolved"],
+                    "asset": res["asset"],
+                    "sha256": res["sha256"]
+                })
+    if installed.length() == 0 and not diag.has_errors():
+        diag.info("No dependencies declared in kirana.json.", "Add one with: kpkg add kiranavec")
+    else:
+        save_lockfile(proj_dir, lck["data"], diag)
+    return _make_result("update" if is_update else "sync", not diag.has_errors(), {"installed": installed}, diag)
+
+## Executes `kpkg remove <name>` from project or global scope.
+## @param opts: Parsed CLI options dict.
+## @param diag: `DiagLog` instance.
+## @returns Structured command result dict.
+def cmd_remove(opts: dict, diag) -> dict:
+    if opts["args"].length() == 0:
+        diag.err(
+            "E_MISSING_ARG",
+            "Missing package name for 'kpkg remove'.",
+            "Example: kpkg remove kiranavec  or  kpkg remove -g kiranalint"
+        )
+        return _make_result("remove", false, {}, diag)
+    name = str(opts["args"][0]).strip()
+    if opts["global"]:
+        gidx = load_global_index()
+        if not gidx.contains(name):
+            diag.warn(
+                "W_NOT_INSTALLED",
+                "Global package '" + name + "' is not installed.",
+                "Run 'kpkg list -g' to see installed global packages."
+            )
+            return _make_result("remove", true, {"removed": false, "name": name, "scope": "global"}, diag)
+        entry = gidx[name]
+        if entry.get("bin") != none and str(entry["bin"]) != "":
+            remove_tree(str(entry["bin"]))
+        remove_tree(path_join(global_dir(), name))
+        fresh = {}
+        for item in gidx.items():
+            if str(item[0]) != name:
+                fresh[str(item[0])] = item[1]
+        save_global_index(fresh)
+        diag.info("Removed global package '" + name + "'.")
+        return _make_result("remove", true, {"removed": true, "name": name, "scope": "global"}, diag)
+
+    proj_dir = str(opts["dir"])
+    man = load_manifest(proj_dir, diag, true)
+    if not man["ok"]:
+        return _make_result("remove", false, {}, diag)
+    had_dep = remove_dependency(man["data"], name)
+    p1 = path_join(project_deps_dir(proj_dir, false), name)
+    p2 = path_join(project_deps_dir(proj_dir, true), name)
+    had_dir = exists(p1) or exists(p2)
+    remove_tree(p1)
+    remove_tree(p2)
+    if not had_dep and not had_dir:
+        diag.warn(
+            "W_NOT_INSTALLED",
+            "Package '" + name + "' is not listed in kirana.json or .kirana/deps.",
+            "Run 'kpkg list' to see project dependencies, or pass '-g' to remove a global package."
+        )
+        return _make_result("remove", true, {"removed": false, "name": name, "scope": "project"}, diag)
+    save_manifest(proj_dir, man["data"], diag)
+    lck = load_lockfile(proj_dir, diag)
+    if lck["ok"] and remove_lock_entry(lck["data"], name):
+        save_lockfile(proj_dir, lck["data"], diag)
+    diag.info("Removed project package '" + name + "'.")
+    return _make_result("remove", true, {"removed": true, "name": name, "scope": "project"}, diag)
+
+## Executes `kpkg list [-g]` to inspect installed project and/or global packages.
+## @param opts: Parsed CLI options dict.
+## @param diag: `DiagLog` instance.
+## @returns Structured command result dict.
+def cmd_list(opts: dict, diag) -> dict:
+    proj_dir = str(opts["dir"])
+    global_pkgs = load_global_index()
+    proj_pkgs = {}
+    man = load_manifest(proj_dir, diag, false)
+    if man["ok"] and man["exists"]:
+        lck = load_lockfile(proj_dir, diag)
+        locked = lck["data"]["packages"] if lck["ok"] else {}
+        for sec in ["dependencies", "devDependencies"]:
+            deps = man["data"].get(sec)
+            if type(deps) == "dict":
+                for item in deps.items():
+                    k = str(item[0])
+                    is_dev = sec == "devDependencies"
+                    inst_dir = path_join(project_deps_dir(proj_dir, is_dev), k)
+                    lk = locked.get(k) if type(locked) == "dict" else none
+                    proj_pkgs[k] = {
+                        "name": k,
+                        "spec": str(item[1]),
+                        "scope": "dev" if is_dev else "project",
+                        "installed": is_dir(inst_dir),
+                        "version": str(lk.get("version")) if type(lk) == "dict" else "",
+                        "path": inst_dir
+                    }
+    if not opts["json"]:
+        if opts["global"]:
+            print("Global Packages (" + str(global_pkgs.keys().length()) + ") in " + global_dir() + ":")
+            for item in global_pkgs.items():
+                e = item[1]
+                print("  " + str(e["name"]) + "@" + str(e["version"]) + "  [" + str(e["kind"]) + "]  " + str(e["path"]))
+        else:
+            print("Project Packages (" + str(proj_pkgs.keys().length()) + "):")
+            for item in proj_pkgs.items():
+                e = item[1]
+                st = "installed" if e["installed"] else "missing (run 'kpkg sync')"
+                print("  " + str(e["name"]) + "  " + str(e["spec"]) + "  [" + str(e["scope"]) + ", " + st + "]")
+            if global_pkgs.keys().length() > 0:
+                print("Global Packages (" + str(global_pkgs.keys().length()) + "):")
+                for item in global_pkgs.items():
+                    e = item[1]
+                    print("  " + str(e["name"]) + "@" + str(e["version"]) + "  [" + str(e["kind"]) + "]")
+    return _make_result("list", true, {
+        "home": kpkg_home(),
+        "bin_dir": bin_dir(),
+        "project": proj_pkgs,
+        "global": global_pkgs
+    }, diag)
+
+## Executes `kpkg doctor` to verify environment tools, PATH, manifest/lockfile drift, and cache health.
+## @param opts: Parsed CLI options dict.
+## @param diag: `DiagLog` instance.
+## @returns Structured diagnostic report dict.
+def cmd_doctor(opts: dict, diag) -> dict:
+    checks = []
+    tools = [
+        ["kirana", "--version", "Install KiranaLang from https://github.com/rvanveshana/kiranalang/releases"],
+        ["tar", "--version", "Install tar (built into Windows 10/11, Linux, and macOS)."],
+        ["git", "--version", "Install Git (https://git-scm.com) to enable 'git+https://' package sources."]
+    ]
+    for t in tools:
+        res = run_os_cmd([t[0], t[1]], 5000)
+        ok = res["ok"]
+        out_line = str(res["stdout"]).replace("\r", "").split("\n")[0].strip() if ok else ""
+        checks.append({"tool": t[0], "ok": ok, "version": out_line})
+        if ok:
+            diag.info("Tool '" + t[0] + "' available: " + out_line)
+        else:
+            diag.warn("W_MISSING_TOOL", "Tool '" + t[0] + "' was not found on PATH.", t[2])
+
+    in_path = is_dir_in_path(bin_dir())
+    if in_path:
+        diag.info("Global bin directory is on PATH: " + bin_dir())
+    else:
+        diag.warn(
+            "W_NOT_IN_PATH",
+            "Global bin directory '" + bin_dir() + "' is not on PATH.",
+            "Add it to PATH so tools installed with 'kpkg add -g' can be run directly."
+        )
+
+    proj_dir = str(opts["dir"])
+    man = load_manifest(proj_dir, diag, false)
+    drift = []
+    if man["ok"] and man["exists"]:
+        lck = load_lockfile(proj_dir, diag)
+        if lck["ok"]:
+            drift = detect_lock_drift(man["data"], lck["data"])
+            for d in drift:
+                diag.warn("W_LOCK_DRIFT", d, "Run 'kpkg sync' to synchronize kirana.lock and .kirana/deps.")
+            if drift.length() == 0:
+                diag.info("kirana.json and kirana.lock are in sync.")
+    return _make_result("doctor", true, {
+        "platform": platform(),
+        "arch": arch(),
+        "home": kpkg_home(),
+        "bin_dir": bin_dir(),
+        "bin_in_path": in_path,
+        "tools": checks,
+        "drift": drift
+    }, diag)
+
+## Executes `kpkg cache [list|clean]` to inspect or purge the shared download cache.
+## @param opts: Parsed CLI options dict.
+## @param diag: `DiagLog` instance.
+## @returns Structured command result dict.
+def cmd_cache(opts: dict, diag) -> dict:
+    sub = str(opts["args"][0]) if opts["args"].length() >= 1 else "list"
+    cdir = cache_dir()
+    if sub == "clean":
+        remove_tree(cdir)
+        diag.info("Cleared shared package cache at " + cdir)
+        return _make_result("cache", true, {"action": "clean", "cache_dir": cdir}, diag)
+    if sub != "list":
+        diag.err(
+            "E_UNKNOWN_SUBCMD",
+            "Unknown cache subcommand '" + sub + "'.",
+            "Use 'kpkg cache list' or 'kpkg cache clean'."
+        )
+        return _make_result("cache", false, {}, diag)
+    files = []
+    total_bytes = 0
+    if is_dir(cdir):
+        for name in list_dir(cdir):
+            p = path_join(cdir, name)
+            if is_file(p):
+                sz = file_size(p)
+                total_bytes = total_bytes + sz
+                files.append({"name": name, "bytes": sz})
+    if not opts["json"]:
+        print("Shared Cache (" + cdir + "): " + str(files.length()) + " file(s), " + str(total_bytes) + " bytes")
+        for f in files:
+            print("  " + str(f["name"]) + "  (" + str(f["bytes"]) + " bytes)")
+    return _make_result("cache", true, {
+        "action": "list", "cache_dir": cdir, "files": files, "total_bytes": total_bytes
+    }, diag)
+
+## Executes `kpkg version` to report version and host environment metadata.
+## @param opts: Parsed CLI options dict.
+## @param diag: `DiagLog` instance.
+## @returns Structured command result dict.
+def cmd_version(opts: dict, diag) -> dict:
+    info = {
+        "version": kpkg_version(),
+        "platform": platform(),
+        "arch": arch(),
+        "home": kpkg_home()
+    }
+    if not opts["json"]:
+        print("kpkg " + kpkg_version() + " (" + platform() + "/" + arch() + ") | home=" + kpkg_home())
+    return _make_result("version", true, info, diag)

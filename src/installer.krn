@@ -1,0 +1,407 @@
+# kirana: language=en
+## kiranapkg.installer — Cached HTTPS Downloader, Verifier, Git/Path Installer & Global Store.
+##
+## Implements the end-to-end package installation flow with SHA-256 verification, shared cache
+## reuse, pre-extraction safety inspection, valid-Kirana-package checks, and clear diagnostics.
+
+from kirana.sys import platform
+from kirana.http import get as http_get, download_file
+from kirana.files import (
+    exists, is_dir, is_file, path_join, copy_file, read_text, write_text, basename
+)
+from kirana.json import decode as json_decode
+from paths import (
+    cache_dir, global_dir, bin_dir, staging_dir, project_deps_dir,
+    ensure_dir, remove_tree, copy_tree, is_dir_in_path, exe_ext, run_os_cmd
+)
+from manifest import format_json_pretty
+from registry import resolve_github_release
+from sources import is_valid_pkg_name, suggest_similar
+from archive import (
+    compute_sha256, parse_sha256sums, extract_archive, validate_kirana_package
+)
+from strutil import is_pkg_char
+
+def _global_index_path() -> str:
+    return path_join(global_dir(), "installed.json")
+
+## Loads the global installed package index (`<kpkg_home>/global/installed.json`).
+## @returns Dict mapping globally installed package names to metadata dicts.
+def load_global_index() -> dict:
+    p = _global_index_path()
+    if not is_file(p):
+        return {}
+    try:
+        data = json_decode(read_text(p))
+        if type(data) == "dict":
+            return data
+    except err:
+        return {}
+    return {}
+
+## Persists the global installed package index (`<kpkg_home>/global/installed.json`).
+## @param index_data: Dictionary of globally installed packages.
+def save_global_index(index_data: dict):
+    ensure_dir(global_dir())
+    write_text(_global_index_path(), format_json_pretty(index_data, 0) + "\n")
+
+def _safe_cache_name(name: str, tag: str, asset: str) -> str:
+    raw = name + "-" + tag + "-" + asset
+    out = ""
+    i = 0
+    while i < raw.length():
+        ch = raw[i : i + 1]
+        out = out + (ch if is_pkg_char(ch) else "_")
+        i = i + 1
+    return out
+
+def _download_to_file(url: str, dest: str, diag) -> bool:
+    ensure_dir(cache_dir())
+    dl_err = ""
+    try:
+        bytes_written = download_file(url, dest, 120000)
+        if bytes_written > 0 and is_file(dest):
+            return true
+    except err:
+        dl_err = str(err)
+    # Fallback to system curl for complex CDN/S3 redirects if native download failed.
+    res = run_os_cmd(["curl", "-fsSL", "-A", "kpkg/0.1.0", "-o", dest, url], 120000)
+    if res["ok"] and is_file(dest):
+        return true
+    detail = str(res["stderr"]).strip()
+    if detail == "" and dl_err != "":
+        detail = dl_err
+    diag.err(
+        "E_DOWNLOAD",
+        "Failed to download package archive from '" + url + "'.",
+        "Check network connectivity, firewall/proxy settings, or verify the URL exists.",
+        detail
+    )
+    return false
+
+def _fetch_expected_sha(sha_url: str, asset_name: str, diag) -> str:
+    if sha_url == "":
+        return ""
+    try:
+        resp = http_get(sha_url, headers={"User-Agent": "kpkg/0.1.0"}, timeout=15000)
+        if resp.ok:
+            found = parse_sha256sums(resp.text, asset_name)
+            if found != "":
+                return found
+    except err:
+        _ = str(err)
+    res = run_os_cmd(["curl", "-fsSL", "-A", "kpkg/0.1.0", sha_url], 15000)
+    if res["ok"]:
+        return parse_sha256sums(str(res["stdout"]), asset_name)
+    diag.warn(
+        "W_SHA_FETCH",
+        "Could not fetch SHA256SUMS.txt from '" + sha_url + "'.",
+        "Will record the locally computed SHA-256 digest in kirana.lock.",
+        str(res["stderr"]).strip()
+    )
+    return ""
+
+def _swap_dir_safe(src_dir: str, dest_dir: str):
+    backup = dest_dir + ".kpkg_bak"
+    remove_tree(backup)
+    if exists(dest_dir):
+        copy_tree(dest_dir, backup)
+        remove_tree(dest_dir)
+    try:
+        copy_tree(src_dir, dest_dir)
+        remove_tree(backup)
+    except err:
+        remove_tree(dest_dir)
+        if exists(backup):
+            copy_tree(backup, dest_dir)
+            remove_tree(backup)
+        raise err
+
+def _install_global_binary(bin_src: str, bin_stem: str, diag) -> str:
+    if bin_src == "" or not is_file(bin_src):
+        return ""
+    ensure_dir(bin_dir())
+    fname = bin_stem + exe_ext() if bin_stem != "" else basename(bin_src)
+    dst = path_join(bin_dir(), fname)
+    copy_file(bin_src, dst)
+    if platform() != "windows":
+        run_os_cmd(["chmod", "+x", dst], 5000)
+    if not is_dir_in_path(bin_dir()):
+        hint = "Add '" + bin_dir() + "' to your PATH so you can run '" + fname + "' directly."
+        diag.warn("W_NOT_IN_PATH", "Global bin directory is not on your PATH.", hint)
+    return dst
+
+def _finalize_install(
+    staged_root: str, pkg_name: str, ver_label: str, resolved_url: str,
+    source_raw: str, sha256: str, asset_name: str, expected_bin: str,
+    scope: str, project_dir: str, is_dev: bool, alias_forced: bool, diag
+) -> dict:
+    val = validate_kirana_package(staged_root, expected_bin)
+    if not val["ok"]:
+        diag.err(
+            "E_INVALID_PACKAGE",
+            "Source '" + source_raw + "' is not a valid KiranaLang package.",
+            "Ensure it contains kirana.json, .krn modules, boards/hal SDK, or a Kirana tool binary.",
+            val["reason"]
+        )
+        return {"ok": false}
+    final_name = pkg_name
+    if not alias_forced and val["inferred_name"] != "" and is_valid_pkg_name(val["inferred_name"]):
+        final_name = val["inferred_name"]
+    final_ver = ver_label
+    if final_ver == "" or final_ver == "latest":
+        final_ver = val["inferred_version"] if val["inferred_version"] != "" else "0.0.0"
+
+    dest_dir = ""
+    bin_installed = ""
+    if scope == "global":
+        dest_dir = path_join(path_join(global_dir(), final_name), final_ver)
+        _swap_dir_safe(staged_root, dest_dir)
+        bin_src = val["bin_path"]
+        if bin_src != "":
+            rel_bin = basename(bin_src)
+            cand = path_join(dest_dir, rel_bin)
+            if not is_file(cand):
+                cand = path_join(path_join(dest_dir, "bin"), rel_bin)
+            if is_file(cand):
+                bin_installed = _install_global_binary(cand, expected_bin, diag)
+        gidx = load_global_index()
+        gidx[final_name] = {
+            "name": final_name,
+            "version": final_ver,
+            "kind": val["detected_kind"],
+            "source": source_raw,
+            "resolved": resolved_url,
+            "sha256": sha256,
+            "path": dest_dir,
+            "bin": bin_installed
+        }
+        save_global_index(gidx)
+    else:
+        deps_root = project_deps_dir(project_dir, is_dev)
+        ensure_dir(deps_root)
+        dest_dir = path_join(deps_root, final_name)
+        _swap_dir_safe(staged_root, dest_dir)
+
+    diag.info("Installed " + final_name + "@" + final_ver + " (" + scope + ") -> " + dest_dir)
+    return {
+        "ok": true,
+        "name": final_name,
+        "version": final_ver,
+        "kind": val["detected_kind"],
+        "scope": scope,
+        "source": source_raw,
+        "resolved": resolved_url,
+        "asset": asset_name,
+        "sha256": sha256,
+        "path": dest_dir,
+        "bin": bin_installed
+    }
+
+def _install_from_archive(
+    archive_url: str, sha_url: str, expected_sha_pin: str, pkg_name: str,
+    ver_label: str, asset_name: str, expected_bin: str, source_raw: str,
+    scope: str, project_dir: str, is_dev: bool, offline: bool, force: bool,
+    alias_forced: bool, diag
+) -> dict:
+    ensure_dir(cache_dir())
+    cname = _safe_cache_name(pkg_name, ver_label, asset_name)
+    cached_file = path_join(cache_dir(), cname)
+    used_cache = is_file(cached_file) and not force
+    if not used_cache:
+        if offline:
+            diag.err(
+                "E_OFFLINE_MISS",
+                "Package archive '" + cname + "' is not in the local cache and --offline is set.",
+                "Run without --offline once while online to populate the cache at " + cache_dir()
+            )
+            return {"ok": false}
+        diag.info("Downloading " + pkg_name + "@" + ver_label + " (" + asset_name + ")...")
+        if not _download_to_file(archive_url, cached_file, diag):
+            return {"ok": false}
+    else:
+        diag.info("Using cached archive: " + cname)
+
+    hres = compute_sha256(cached_file)
+    if not hres["ok"]:
+        diag.err(
+            "E_HASH_TOOL",
+            "Could not compute SHA-256 checksum for '" + cached_file + "'.",
+            "Ensure certutil/PowerShell (Windows) or sha256sum/shasum (Linux/macOS) is available.",
+            hres["error"]
+        )
+        return {"ok": false}
+    actual_sha = hres["sha256"]
+    expected_sha = expected_sha_pin.strip().lower()
+    if expected_sha == "" and not offline and sha_url != "":
+        expected_sha = _fetch_expected_sha(sha_url, asset_name, diag)
+    if expected_sha != "":
+        if actual_sha != expected_sha:
+            remove_tree(cached_file)
+            diag.err(
+                "E_CHECKSUM",
+                "SHA-256 verification failed for '" + asset_name + "' (corrupted or tampered archive).",
+                "Re-run with --force to re-download, or verify the release checksum on the upstream repository.",
+                "expected=" + expected_sha + " actual=" + actual_sha
+            )
+            return {"ok": false}
+        diag.info("Verified SHA-256 checksum (" + actual_sha[0:12] + "...).")
+    else:
+        diag.warn(
+            "W_NO_CHECKSUM",
+            "No upstream SHA256SUMS.txt found for '" + asset_name + "'; pinning computed SHA-256 locally.",
+            "SHA-256 " + actual_sha[0:16] + "... will be locked in kirana.lock for future verification."
+        )
+
+    stage_path = path_join(staging_dir(), pkg_name + "_stage")
+    ex = extract_archive(cached_file, stage_path)
+    if not ex["ok"]:
+        remove_tree(stage_path)
+        if ex["unsafe_entry"] != "":
+            diag.err(
+                "E_UNSAFE_ARCHIVE",
+                "Blocked unsafe archive containing path traversal entry '" + ex["unsafe_entry"] + "'.",
+                "Do not install untrusted archives that attempt to write outside the package directory."
+            )
+        else:
+            diag.err(
+                "E_EXTRACT",
+                "Failed to extract archive '" + asset_name + "'.",
+                "Verify the file is a valid .tar.gz or .zip archive and 'tar' is installed.",
+                ex["error"]
+            )
+        return {"ok": false}
+
+    res = _finalize_install(
+        ex["root_dir"], pkg_name, ver_label, archive_url, source_raw,
+        actual_sha, asset_name, expected_bin, scope, project_dir,
+        is_dev, alias_forced, diag
+    )
+    remove_tree(stage_path)
+    return res
+
+def _install_from_git(
+    spec: dict, scope: str, project_dir: str, is_dev: bool,
+    offline: bool, alias_forced: bool, diag
+) -> dict:
+    if offline:
+        diag.err(
+            "E_OFFLINE_GIT",
+            "Cannot clone remote Git repository '" + spec["url"] + "' while --offline is set.",
+            "Re-run without --offline, or use a local 'path:../repo' specifier."
+        )
+        return {"ok": false}
+    stage_path = path_join(staging_dir(), spec["name"] + "_git")
+    remove_tree(stage_path)
+    ensure_dir(staging_dir())
+    cmd = ["git", "clone", "--depth", "1"]
+    if spec["ref"] != "":
+        cmd.append("--branch")
+        cmd.append(spec["ref"])
+    cmd.append(spec["url"])
+    cmd.append(stage_path)
+    diag.info("Cloning Git repository " + spec["url"] + "...")
+    res = run_os_cmd(cmd, 120000)
+    if not res["ok"]:
+        remove_tree(stage_path)
+        diag.err(
+            "E_GIT_CLONE",
+            "Failed to clone Git repository '" + spec["url"] + "'.",
+            "Check that 'git' is installed, the URL/branch/tag exists, and credentials are configured.",
+            str(res["stderr"]).strip()
+        )
+        return {"ok": false}
+    rev = run_os_cmd(["git", "-C", stage_path, "rev-parse", "HEAD"], 10000)
+    commit_sha = str(rev["stdout"]).strip() if rev["ok"] else "git-head"
+    ver_label = spec["ref"] if spec["ref"] != "" else commit_sha[0:12]
+    out = _finalize_install(
+        stage_path, spec["name"], ver_label, spec["url"], spec["raw"],
+        commit_sha, "git", "", scope, project_dir, is_dev, alias_forced, diag
+    )
+    remove_tree(stage_path)
+    return out
+
+def _install_from_path(
+    spec: dict, scope: str, project_dir: str, is_dev: bool,
+    alias_forced: bool, diag
+) -> dict:
+    lp = spec["local_path"]
+    if not is_dir(lp):
+        cand = path_join(project_dir, lp)
+        if is_dir(cand):
+            lp = cand
+    if not is_dir(lp):
+        diag.err(
+            "E_PATH_NOT_FOUND",
+            "Local package directory '" + spec["local_path"] + "' does not exist.",
+            "Check the relative or absolute path in 'path:<dir>' and try again."
+        )
+        return {"ok": false}
+    diag.info("Installing local package from '" + lp + "'...")
+    return _finalize_install(
+        lp, spec["name"], "local", lp, spec["raw"], "local-path",
+        "path", "", scope, project_dir, is_dev, alias_forced, diag
+    )
+
+## Installs a parsed package source into project or global scope with full validation.
+## @param spec: Parsed descriptor from `parse_source_spec()`.
+## @param catalog: Merged registry catalog from `load_catalog()`.
+## @param opts: Dict with `scope`, `project_dir`, `is_dev`, `offline`, `force`, `alias_forced`, `pinned_sha`.
+## @param diag: `DiagLog` instance for all INFO/WARN/ERROR diagnostics.
+## @returns Result dict with `ok` and installed package metadata.
+def install_package(spec: dict, catalog: dict, opts: dict, diag) -> dict:
+    kind = spec["kind"]
+    scope = str(opts["scope"])
+    project_dir = str(opts["project_dir"])
+    is_dev = opts["is_dev"]
+    offline = opts["offline"]
+    force = opts["force"]
+    alias_forced = opts["alias_forced"]
+    pinned_sha = str(opts.get("pinned_sha")) if opts.get("pinned_sha") != none else ""
+
+    if kind == "path":
+        return _install_from_path(spec, scope, project_dir, is_dev, alias_forced, diag)
+    if kind == "git":
+        return _install_from_git(spec, scope, project_dir, is_dev, offline, alias_forced, diag)
+    if kind == "archive":
+        asset_name = basename(spec["url"].split("?")[0])
+        if asset_name == "":
+            asset_name = spec["name"] + ".tar.gz"
+        return _install_from_archive(
+            spec["url"], "", pinned_sha, spec["name"], "url", asset_name, "",
+            spec["raw"], scope, project_dir, is_dev, offline, force, alias_forced, diag
+        )
+    if kind == "github":
+        rel = resolve_github_release(spec["repo"], spec["version_range"], "platform", diag)
+        if not rel["ok"]:
+            return {"ok": false}
+        return _install_from_archive(
+            rel["download_url"], rel["sha_url"], pinned_sha, spec["name"],
+            rel["tag"], rel["asset_name"], "", spec["raw"], scope, project_dir,
+            is_dev, offline, force, alias_forced, diag
+        )
+    # Registry package lookup
+    reg_key = str(spec["registry_name"])
+    if not catalog.contains(reg_key):
+        sugg = suggest_similar(reg_key, catalog.keys())
+        hint = "Run 'kpkg search' to view official packages, or install any repo with 'kpkg add github:owner/repo'."
+        if sugg != "":
+            hint = "Did you mean '" + sugg + "'? " + hint
+        diag.err("E_UNKNOWN_PACKAGE", "Package '" + reg_key + "' was not found in the registry.", hint)
+        return {"ok": false}
+    entry = catalog[reg_key]
+    eff_scope = scope
+    if eff_scope == "auto":
+        eff_scope = str(entry.get("default_scope"))
+        if eff_scope == "":
+            eff_scope = "project"
+    rel = resolve_github_release(
+        str(entry["repo"]), spec["version_range"], str(entry["asset_kind"]), diag
+    )
+    if not rel["ok"]:
+        return {"ok": false}
+    return _install_from_archive(
+        rel["download_url"], rel["sha_url"], pinned_sha, spec["name"],
+        rel["tag"], rel["asset_name"], str(entry["bin"]), spec["raw"],
+        eff_scope, project_dir, is_dev, offline, force, alias_forced, diag
+    )

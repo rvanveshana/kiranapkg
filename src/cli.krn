@@ -1,0 +1,108 @@
+# kirana: language=en
+## kiranapkg.cli — Command-Line Argument Parser & Human-Friendly Usage Help.
+
+from kirana.files import cwd
+from strutil import starts_with
+
+## Returns the formatted CLI help text for `kpkg`.
+## @returns Multi-line usage guide string.
+def usage_text() -> str:
+    lines = [
+        "KiranaPkg (kpkg) — Official KiranaLang Package Manager",
+        "",
+        "Usage:",
+        "  kpkg <command> [arguments] [options]",
+        "",
+        "Commands:",
+        "  init [name]            Create a starter kirana.json in the project directory",
+        "  search [query]         Search official & custom registries for packages",
+        "  add <spec>             Install a package (project scope by default, -g for global)",
+        "  sync                   Install/verify all dependencies from kirana.json & kirana.lock",
+        "  update                 Resolve latest compatible versions and refresh kirana.lock",
+        "  remove <name>          Remove a package from project or global (-g) scope",
+        "  list                   List installed project and global packages",
+        "  doctor                 Check toolchain, PATH, manifest/lockfile drift, and cache",
+        "  cache [list|clean]     Inspect or clear the shared archive cache",
+        "  version                Print kpkg version and environment info",
+        "",
+        "Supported Package Specifiers (<spec>):",
+        "  kiranalint             Official registry package (or kiranalint@^0.6.1)",
+        "  github:owner/repo      Any GitHub repo release (or github:owner/repo@v1.0.0)",
+        "  git+https://...#ref    Any Git host (GitLab, Bitbucket, Gitea, self-hosted)",
+        "  https://...tar.gz      Direct HTTPS .tar.gz / .tgz / .zip archive URL",
+        "  path:../my-lib         Local filesystem package directory",
+        "",
+        "Options:",
+        "  -g, --global           Install, list, or remove in global user scope",
+        "  -D, --dev              Save under devDependencies (.kirana/dev_deps)",
+        "  --as <name>            Override inferred package name (for URLs/Git repos)",
+        "  --dir <path>           Run against a specific project directory (default: cwd)",
+        "  --json                 Emit machine-readable JSON output (for IDE / CI)",
+        "  --offline              Use shared cache only; never access the network",
+        "  --force                Re-download / overwrite existing files",
+        "  -h, --help             Show this help message",
+        "  -v, --version          Show kpkg version"
+    ]
+    return "\n".join(lines)
+
+## Parses raw `argv()` into a structured options dictionary with clear error/hint fields.
+## @param raw_args: Raw CLI argument list from `kirana.sys.argv()`.
+## @returns Dict of parsed CLI options (`command`, `args`, `global`, `dev`, `alias`, `dir`, `json`, `offline`, `force`).
+def parse_cli_args(raw_args: list) -> dict:
+    opts = {
+        "command": "",
+        "args": [],
+        "global": false,
+        "dev": false,
+        "alias": "",
+        "dir": cwd(),
+        "json": false,
+        "offline": false,
+        "force": false,
+        "help": false,
+        "error": "",
+        "hint": ""
+    }
+    i = 0
+    while i < raw_args.length():
+        a = str(raw_args[i])
+        if a == "-h" or a == "--help":
+            opts["help"] = true
+        elif a == "-v" or a == "--version":
+            opts["command"] = "version"
+        elif a == "-g" or a == "--global":
+            opts["global"] = true
+        elif a == "-D" or a == "--dev":
+            opts["dev"] = true
+        elif a == "--json":
+            opts["json"] = true
+        elif a == "--offline":
+            opts["offline"] = true
+        elif a == "--force":
+            opts["force"] = true
+        elif a == "--as":
+            if i + 1 >= raw_args.length():
+                opts["error"] = "Flag '--as' requires a package name value."
+                opts["hint"] = "Example: kpkg add https://example.com/lib.tar.gz --as mylib"
+                return opts
+            i = i + 1
+            opts["alias"] = str(raw_args[i])
+        elif a == "--dir":
+            if i + 1 >= raw_args.length():
+                opts["error"] = "Flag '--dir' requires a directory path."
+                opts["hint"] = "Example: kpkg sync --dir ./my-app"
+                return opts
+            i = i + 1
+            opts["dir"] = str(raw_args[i])
+        elif starts_with(a, "-"):
+            opts["error"] = "Unknown option '" + a + "'."
+            opts["hint"] = "Run 'kpkg --help' to see all supported flags."
+            return opts
+        elif opts["command"] == "":
+            opts["command"] = a
+        else:
+            opts["args"].append(a)
+        i = i + 1
+    if opts["command"] == "" and not opts["help"]:
+        opts["help"] = true
+    return opts

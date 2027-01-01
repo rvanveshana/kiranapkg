@@ -1,0 +1,247 @@
+# kirana: language=en
+## kiranapkg.sources — Package Specifier Parser, URL Security Checks & Typo Suggestions.
+##
+## Parses all 5 supported Kirana package source forms:
+## 1. Curated/custom registry name: `kiranalint`, `kiranadb@^0.6.1`
+## 2. GitHub shorthand: `github:owner/repo`, `github:owner/repo@v1.2.0`
+## 3. Arbitrary Git URL: `git+https://host/org/repo.git#v1.0.0`
+## 4. Direct HTTPS archive URL: `https://host/path/pkg.tar.gz` or `.zip`
+## 5. Local path dependency: `path:../my-lib`
+
+from semver import is_valid_range
+from strutil import starts_with, ends_with, is_pkg_char
+
+## Validates a Kirana package identifier (alphanumeric, `-`, `_`, `.`, no path separators).
+## @param name: Candidate package name.
+## @returns `true` if `name` is safe and well-formed.
+def is_valid_pkg_name(name: str) -> bool:
+    if name.length() == 0 or name.length() > 64:
+        return false
+    if name == "." or name == ".." or name.find("..") >= 0:
+        return false
+    if name.find("/") >= 0 or name.find("\\") >= 0 or name.find(" ") >= 0:
+        return false
+    i = 0
+    while i < name.length():
+        if not is_pkg_char(name[i : i + 1]):
+            return false
+        i = i + 1
+    return true
+
+def _strip_archive_suffix(filename: str) -> str:
+    low = filename.lower()
+    if ends_with(low, ".tar.gz"):
+        return filename[0 : filename.length() - 7]
+    if ends_with(low, ".tgz"):
+        return filename[0 : filename.length() - 4]
+    if ends_with(low, ".zip"):
+        return filename[0 : filename.length() - 4]
+    return filename
+
+def _infer_name_from_url(url: str) -> str:
+    clean = url
+    q = clean.find("?")
+    if q >= 0:
+        clean = clean[0:q]
+    h = clean.find("#")
+    if h >= 0:
+        clean = clean[0:h]
+    while ends_with(clean, "/"):
+        clean = clean[0 : clean.length() - 1]
+    parts = clean.split("/")
+    last = parts[parts.length() - 1]
+    if ends_with(last, ".git"):
+        last = last[0 : last.length() - 4]
+    last = _strip_archive_suffix(last)
+    if is_valid_pkg_name(last):
+        return last
+    return "package"
+
+def _fail_spec(code: str, msg: str, hint: str) -> dict:
+    return {
+        "ok": false,
+        "code": code,
+        "error": msg,
+        "hint": hint,
+        "kind": "",
+        "name": "",
+        "version_range": "",
+        "repo": "",
+        "url": "",
+        "ref": "",
+        "local_path": "",
+        "raw": ""
+    }
+
+## Parses a CLI or `kirana.json` package specifier into a structured source descriptor.
+## @param spec: Specifier string (registry name, `github:...`, `git+https://...`, `https://...`, or `path:...`).
+## @param alias_name: Optional explicit package name override from `--as <name>`.
+## @returns Structured source dict (`ok`, `kind`, `name`, `version_range`, `repo`, `url`, `ref`, `local_path`).
+def parse_source_spec(spec: str, alias_name: str = "") -> dict:
+    raw = spec.strip()
+    if raw == "":
+        return _fail_spec(
+            "E_INVALID_SPEC",
+            "Package specifier cannot be empty.",
+            "Pass a registry name, 'github:owner/repo', 'git+https://...', 'https://...tar.gz', or 'path:../lib'."
+        )
+    if alias_name != "" and not is_valid_pkg_name(alias_name):
+        return _fail_spec(
+            "E_INVALID_NAME",
+            "Invalid package alias '" + alias_name + "'.",
+            "Use only letters, digits, '-', '_', or '.' (no spaces, slashes, or '..')."
+        )
+
+    # Reject insecure plain HTTP URLs explicitly with a clear security hint.
+    if starts_with(raw, "http://") or starts_with(raw, "git+http://"):
+        return _fail_spec(
+            "E_INSECURE_URL",
+            "Refusing insecure HTTP package URL: " + raw,
+            "Use an 'https://' URL for remote packages, or use 'path:../local-pkg' for local development."
+        )
+
+    # 5. Local path dependency: path:../my-lib
+    if starts_with(raw, "path:"):
+        lp = raw[5 : raw.length()].strip()
+        if lp == "":
+            return _fail_spec(
+                "E_INVALID_SPEC",
+                "Local path specifier 'path:' is missing a directory path.",
+                "Example: kpkg add path:../my-kirana-lib"
+            )
+        norm = lp.replace("\\", "/")
+        while ends_with(norm, "/"):
+            norm = norm[0 : norm.length() - 1]
+        segs = norm.split("/")
+        inferred = segs[segs.length() - 1]
+        if inferred == "." or inferred == ".." or not is_valid_pkg_name(inferred):
+            inferred = "local-pkg"
+        name = alias_name if alias_name != "" else inferred
+        return {
+            "ok": true, "code": "", "error": "", "hint": "",
+            "kind": "path", "name": name, "version_range": raw,
+            "repo": "", "url": "", "ref": "", "local_path": lp, "raw": raw
+        }
+
+    # 2. GitHub shorthand: github:owner/repo[@ver]
+    if starts_with(raw, "github:"):
+        rest = raw[7 : raw.length()].strip()
+        ver = "latest"
+        at_idx = rest.find("@")
+        if at_idx >= 0:
+            ver = rest[at_idx + 1 : rest.length()].strip()
+            rest = rest[0:at_idx].strip()
+        slash_parts = rest.split("/")
+        if slash_parts.length() != 2 or slash_parts[0] == "" or slash_parts[1] == "":
+            return _fail_spec(
+                "E_INVALID_SPEC",
+                "Invalid GitHub package specifier '" + raw + "'.",
+                "Expected format: github:owner/repo or github:owner/repo@v1.0.0"
+            )
+        repo_name = slash_parts[1]
+        if ends_with(repo_name, ".git"):
+            repo_name = repo_name[0 : repo_name.length() - 4]
+        name = alias_name if alias_name != "" else repo_name
+        return {
+            "ok": true, "code": "", "error": "", "hint": "",
+            "kind": "github", "name": name, "version_range": ver,
+            "repo": slash_parts[0] + "/" + repo_name, "url": "", "ref": ver,
+            "local_path": "", "raw": raw
+        }
+
+    # 3. Arbitrary Git URL: git+https://...[#ref] or https://...repo.git
+    if starts_with(raw, "git+https://") or (starts_with(raw, "https://") and raw.find(".git") >= 0):
+        u = raw[4 : raw.length()] if starts_with(raw, "git+") else raw
+        ref = ""
+        hash_idx = u.find("#")
+        if hash_idx >= 0:
+            ref = u[hash_idx + 1 : u.length()].strip()
+            u = u[0:hash_idx].strip()
+        name = alias_name if alias_name != "" else _infer_name_from_url(u)
+        return {
+            "ok": true, "code": "", "error": "", "hint": "",
+            "kind": "git", "name": name, "version_range": raw,
+            "repo": "", "url": u, "ref": ref, "local_path": "", "raw": raw
+        }
+
+    # 4. Direct HTTPS archive URL: https://.../*.tar.gz|*.tgz|*.zip
+    if starts_with(raw, "https://"):
+        low = raw.lower()
+        q = low.find("?")
+        clean_low = low[0:q] if q >= 0 else low
+        is_arc = (
+            ends_with(clean_low, ".tar.gz")
+            or ends_with(clean_low, ".tgz")
+            or ends_with(clean_low, ".zip")
+        )
+        if not is_arc:
+            return _fail_spec(
+                "E_UNSUPPORTED_URL",
+                "Unsupported remote URL '" + raw + "'.",
+                "Direct URLs must end in .tar.gz, .tgz, or .zip. For Git repos, prefix with 'git+'."
+            )
+        name = alias_name if alias_name != "" else _infer_name_from_url(raw)
+        return {
+            "ok": true, "code": "", "error": "", "hint": "",
+            "kind": "archive", "name": name, "version_range": raw,
+            "repo": "", "url": raw, "ref": "", "local_path": "", "raw": raw
+        }
+
+    # 1. Registry name: name[@range]
+    pkg_name = raw
+    ver_range = "latest"
+    at_idx = raw.find("@")
+    if at_idx >= 0:
+        pkg_name = raw[0:at_idx].strip()
+        ver_range = raw[at_idx + 1 : raw.length()].strip()
+        if ver_range == "":
+            ver_range = "latest"
+    if not is_valid_pkg_name(pkg_name):
+        return _fail_spec(
+            "E_INVALID_NAME",
+            "Invalid package name '" + pkg_name + "'.",
+            "Use a registry name like 'kiranalint', 'github:owner/repo', 'git+https://...', or 'path:../lib'."
+        )
+    if not is_valid_range(ver_range):
+        return _fail_spec(
+            "E_INVALID_VERSION",
+            "Invalid version range '" + ver_range + "' for package '" + pkg_name + "'.",
+            "Use 'latest', an exact version ('0.6.1' or 'v0.6.1'), or a semver range ('^0.6.0', '~0.6.1', '>=0.6.0')."
+        )
+    name = alias_name if alias_name != "" else pkg_name
+    return {
+        "ok": true, "code": "", "error": "", "hint": "",
+        "kind": "registry", "name": name, "registry_name": pkg_name,
+        "version_range": ver_range, "repo": "", "url": "", "ref": "",
+        "local_path": "", "raw": raw
+    }
+
+def _shared_bigram_score(a: str, b: str) -> int:
+    la = a.lower()
+    lb = b.lower()
+    if la == lb:
+        return 1000
+    score = 0
+    if lb.find(la) >= 0 or la.find(lb) >= 0:
+        score = score + 20
+    i = 0
+    while i + 1 < la.length():
+        bg = la[i : i + 2]
+        if lb.find(bg) >= 0:
+            score = score + 3
+        i = i + 1
+    return score
+
+## Suggests the closest known package name from `known_names` when a user makes a typo.
+## @param query: Unknown package name entered by the user.
+## @param known_names: List of valid package names from the registry.
+## @returns Best matching name, or `""` if none is close.
+def suggest_similar(query: str, known_names: list) -> str:
+    best = ""
+    best_score = 5
+    for cand in known_names:
+        sc = _shared_bigram_score(query, str(cand))
+        if sc > best_score:
+            best_score = sc
+            best = str(cand)
+    return best

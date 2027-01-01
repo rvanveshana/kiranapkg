@@ -1,0 +1,30 @@
+name: Docs — Build & Deploy KiranaDoc
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install KiranaDoc
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/rvanveshana/kiranadoc/releases/latest/download/kiranadoc-linux-x86_64.tar.gz" -o /tmp/kiranadoc.tar.gz
+          tar -xzf /tmp/kiranadoc.tar.gz -C /tmp
+          chmod +x /tmp/kiranadoc
+      - name: Build documentation site
+        run: /tmp/kiranadoc --config kiranadoc.json --out site
+      - name: Deploy to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./site
+          keep_files: true

@@ -1,0 +1,130 @@
+name: Release KiranaPkg (kpkg) Binaries
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: false
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            zig_target: x86_64-linux
+            ext: ""
+          - os: windows-latest
+            target: windows-x86_64
+            zig_target: x86_64-windows
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install KiranaLang toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _kirana_bin
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            URL="https://github.com/rvanveshana/kiranalang/releases/latest/download/kirana-${{ matrix.target }}.zip"
+            curl -fsSL "$URL" -o _kirana_pkg.zip
+            pwsh -NoProfile -Command "Expand-Archive -Path _kirana_pkg.zip -DestinationPath _kirana_bin -Force"
+          else
+            URL="https://github.com/rvanveshana/kiranalang/releases/latest/download/kirana-${{ matrix.target }}.tar.gz"
+            curl -fsSL "$URL" -o _kirana_pkg.tar.gz
+            tar -xzf _kirana_pkg.tar.gz -C _kirana_bin
+            chmod +x _kirana_bin/kirana
+          fi
+
+      - name: Test & Build kpkg Native Binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./_kirana_bin/kirana${{ matrix.ext }} test
+          mkdir -p dist
+          ./_kirana_bin/kirana${{ matrix.ext }} build src/main.krn --target ${{ matrix.zig_target }} -o "dist/kpkg${{ matrix.ext }}"
+          chmod +x "dist/kpkg${{ matrix.ext }}" || true
+          "./dist/kpkg${{ matrix.ext }}" version --json
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path dist/kpkg.exe,README.md -DestinationPath dist/kiranapkg-${{ matrix.target }}.zip -Force"
+          else
+            chmod +x dist/kpkg
+            tar -czf "dist/kiranapkg-${{ matrix.target }}.tar.gz" -C dist kpkg
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kiranapkg-${{ matrix.target }}
+          path: |
+            dist/kiranapkg-*.tar.gz
+            dist/kiranapkg-*.zip
+          if-no-files-found: ignore
+
+  publish:
+    needs: [build]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Generate Release Notes
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="${PREV_TAG}..${TAG}"
+            COMPARE_URL="https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+          else
+            RANGE="${TAG}"
+            COMPARE_URL="https://github.com/${GITHUB_REPOSITORY}/commits/${TAG}"
+          fi
+          {
+            echo "## KiranaPkg (kpkg) ${TAG}"
+            echo ""
+            echo "Official package manager for KiranaLang tools, libraries, and embedded SDKs."
+            echo ""
+            echo "### Highlights"
+            git log "$RANGE" --no-merges --pretty=format:"- %s (\`%h\`)"
+            echo ""
+            echo ""
+            echo "### Links"
+            echo "- **Documentation**: https://rvanveshana.github.io/kiranapkg/latest/"
+            echo "- **Full Changelog**: ${COMPARE_URL}"
+            echo ""
+            echo "---"
+            echo "**Author:** Ravikirana Byadarahalli · **Sponsor:** [RV Anveshana](https://rvanveshana.com)"
+          } > release_notes.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "${{ inputs.tag || github.ref_name }}"
+          body_path: release_notes.md
+          generate_release_notes: false
+          append_body: false
+          files: artifacts/*

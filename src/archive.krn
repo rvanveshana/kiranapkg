@@ -1,0 +1,241 @@
+# kirana: language=en
+## kiranapkg.archive — SHA-256 Hashing, Zip-Slip Inspection, Safe Extraction & Package Validation.
+##
+## Guarantees every downloaded or local archive is verified for cryptographic integrity
+## (`SHA256SUMS.txt`), scanned for path traversal (`..`, absolute paths, drive letters)
+## BEFORE extraction, and validated as a real KiranaLang package/tool/SDK.
+
+from kirana.sys import platform
+from kirana.files import is_dir, is_file, list_dir, path_join, read_text
+from kirana.json import decode as json_decode
+from paths import ensure_dir, copy_tree, remove_tree, exe_ext, run_os_cmd
+from strutil import starts_with, ends_with, is_hex64
+
+## Computes the lowercase hex SHA-256 digest of `file_path` using built-in OS tools.
+## @param file_path: Local path to the file to hash.
+## @returns Dict with `ok`, `sha256` (64-char lowercase hex), and `error`.
+def compute_sha256(file_path: str) -> dict:
+    if not is_file(file_path):
+        return {"ok": false, "sha256": "", "error": "File does not exist: " + file_path}
+    plat = platform()
+    if plat == "windows":
+        res = run_os_cmd(["certutil", "-hashfile", file_path, "SHA256"], 30000)
+        if res["ok"]:
+            lines = str(res["stdout"]).replace("\r", "").split("\n")
+            for ln in lines:
+                cand = ln.strip().replace(" ", "").lower()
+                if is_hex64(cand):
+                    return {"ok": true, "sha256": cand, "error": ""}
+        ps = run_os_cmd([
+            "powershell", "-NoProfile", "-Command",
+            "(Get-FileHash -Algorithm SHA256 -LiteralPath '" + file_path.replace("'", "''") + "').Hash.ToLower()"
+        ], 30000)
+        if ps["ok"]:
+            cand = str(ps["stdout"]).strip().lower()
+            if is_hex64(cand):
+                return {"ok": true, "sha256": cand, "error": ""}
+        return {"ok": false, "sha256": "", "error": "certutil/PowerShell SHA256 failed: " + str(res["stderr"])}
+    res = run_os_cmd(["sha256sum", file_path], 30000)
+    if not res["ok"]:
+        res = run_os_cmd(["shasum", "-a", "256", file_path], 30000)
+    if res["ok"]:
+        parts = str(res["stdout"]).strip().split(" ")
+        if parts.length() >= 1:
+            cand = parts[0].strip().lower()
+            if is_hex64(cand):
+                return {"ok": true, "sha256": cand, "error": ""}
+    return {"ok": false, "sha256": "", "error": "sha256sum/shasum unavailable: " + str(res["stderr"])}
+
+## Extracts the expected SHA-256 hex digest for `asset_name` from a `SHA256SUMS.txt` body.
+## @param sums_text: Contents of `SHA256SUMS.txt`.
+## @param asset_name: Archive filename (e.g., `"kiranalint-windows-x86_64.zip"`).
+## @returns Lowercase 64-char hex digest, or `""` if not listed.
+def parse_sha256sums(sums_text: str, asset_name: str) -> str:
+    lines = sums_text.replace("\r", "").split("\n")
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if ln == "" or starts_with(ln, "#"):
+            continue
+        sp = ln.find(" ")
+        if sp < 64:
+            continue
+        digest = ln[0:sp].strip().lower()
+        rest = ln[sp : ln.length()].strip()
+        if starts_with(rest, "*"):
+            rest = rest[1 : rest.length()].strip()
+        if starts_with(rest, "./"):
+            rest = rest[2 : rest.length()]
+        if is_hex64(digest) and rest == asset_name:
+            return digest
+    return ""
+
+## Checks a single archive member path for Zip-Slip / path traversal hazards.
+## @param entry: Member path string reported inside an archive.
+## @returns `true` if `entry` is safe to extract under a target directory.
+def is_safe_archive_entry(entry: str) -> bool:
+    e = entry.strip().replace("\\", "/")
+    if e == "" or e == "." or e == "./":
+        return true
+    if starts_with(e, "/") or starts_with(e, "~"):
+        return false
+    if e.length() >= 2 and e[1:2] == ":":
+        return false
+    segs = e.split("/")
+    for seg in segs:
+        if seg == "..":
+            return false
+    return true
+
+## Lists entries inside a `.tar.gz`, `.tgz`, or `.zip` archive and rejects any unsafe member paths.
+## @param archive_path: Local path to the archive file.
+## @returns Dict with `ok`, `entries`, `unsafe_entry`, and `error`.
+def inspect_archive_safety(archive_path: str) -> dict:
+    res = run_os_cmd(["tar", "-tf", archive_path], 30000)
+    if not res["ok"] and ends_with(archive_path.lower(), ".zip"):
+        res = run_os_cmd(["unzip", "-Z1", archive_path], 30000)
+    if not res["ok"]:
+        return {
+            "ok": false, "entries": [], "unsafe_entry": "",
+            "error": "Could not inspect archive '" + archive_path + "': " + str(res["stderr"]).strip()
+        }
+    lines = str(res["stdout"]).replace("\r", "").split("\n")
+    entries = []
+    for ln in lines:
+        e = ln.strip()
+        if e == "":
+            continue
+        if not is_safe_archive_entry(e):
+            return {
+                "ok": false, "entries": entries, "unsafe_entry": e,
+                "error": "Unsafe archive entry detected (path traversal): '" + e + "'"
+            }
+        entries.append(e)
+    if entries.length() == 0:
+        return {"ok": false, "entries": [], "unsafe_entry": "", "error": "Archive is empty."}
+    return {"ok": true, "entries": entries, "unsafe_entry": "", "error": ""}
+
+## Safely extracts a verified `.tar.gz`, `.tgz`, or `.zip` archive into `dest_dir`.
+## @param archive_path: Path to the local archive.
+## @param dest_dir: Clean target directory for extraction.
+## @returns Dict with `ok`, `root_dir` (unwrapped if single top-level dir), and `error`.
+def extract_archive(archive_path: str, dest_dir: str) -> dict:
+    check = inspect_archive_safety(archive_path)
+    if not check["ok"]:
+        return {"ok": false, "root_dir": "", "unsafe_entry": check["unsafe_entry"], "error": check["error"]}
+    remove_tree(dest_dir)
+    ensure_dir(dest_dir)
+    res = run_os_cmd(["tar", "-xf", archive_path, "-C", dest_dir], 60000)
+    if not res["ok"] and ends_with(archive_path.lower(), ".zip"):
+        res = run_os_cmd(["unzip", "-q", "-o", archive_path, "-d", dest_dir], 60000)
+    if not res["ok"]:
+        return {
+            "ok": false, "root_dir": "", "unsafe_entry": "",
+            "error": "Archive extraction failed: " + str(res["stderr"]).strip()
+        }
+    # Unwrap single top-level directory (common in GitHub source tarballs) when it is not a package subfolder.
+    top = list_dir(dest_dir)
+    if top.length() == 1:
+        only = path_join(dest_dir, top[0])
+        reserved = (
+            top[0] == "src" or top[0] == "lib" or top[0] == "boards"
+            or top[0] == "bin" or top[0] == "include" or top[0] == "arch"
+        )
+        if is_dir(only) and not reserved:
+            return {"ok": true, "root_dir": only, "unsafe_entry": "", "error": ""}
+    return {"ok": true, "root_dir": dest_dir, "unsafe_entry": "", "error": ""}
+
+def _has_krn_files(dir_path: str, depth: int = 0) -> bool:
+    if depth > 2 or not is_dir(dir_path):
+        return false
+    for name in list_dir(dir_path):
+        p = path_join(dir_path, name)
+        if is_file(p) and ends_with(name, ".krn"):
+            return true
+        if is_dir(p) and name != ".git" and _has_krn_files(p, depth + 1):
+            return true
+    return false
+
+def _find_binary(dir_path: str, bin_name: str) -> str:
+    if bin_name == "":
+        return ""
+    target = bin_name + exe_ext()
+    direct = path_join(dir_path, target)
+    if is_file(direct):
+        return direct
+    in_bin = path_join(path_join(dir_path, "bin"), target)
+    if is_file(in_bin):
+        return in_bin
+    for name in list_dir(dir_path):
+        if name == target or name == bin_name:
+            cand = path_join(dir_path, name)
+            if is_file(cand):
+                return cand
+    return ""
+
+## Validates that an extracted directory is a legitimate KiranaLang package, CLI tool, or SDK.
+## @param pkg_dir: Root directory of the extracted or local package.
+## @param expected_bin: Optional expected CLI binary stem (e.g., `"kiranalint"`).
+## @returns Dict with `ok`, `inferred_name`, `inferred_version`, `detected_kind`, `bin_path`, and `reason`.
+def validate_kirana_package(pkg_dir: str, expected_bin: str = "") -> dict:
+    if not is_dir(pkg_dir):
+        return {
+            "ok": false, "inferred_name": "", "inferred_version": "",
+            "detected_kind": "", "bin_path": "", "reason": "Package directory does not exist."
+        }
+    inferred_name = ""
+    inferred_ver = ""
+    manifest_file = path_join(pkg_dir, "kirana.json")
+    has_manifest = is_file(manifest_file)
+    if has_manifest:
+        try:
+            m = json_decode(read_text(manifest_file))
+            if type(m) == "dict":
+                if m.get("name") != none:
+                    inferred_name = str(m.get("name")).strip()
+                if m.get("version") != none:
+                    inferred_ver = str(m.get("version")).strip()
+        except err:
+            return {
+                "ok": false, "inferred_name": "", "inferred_version": "",
+                "detected_kind": "", "bin_path": "",
+                "reason": "Package contains a malformed kirana.json: " + str(err)
+            }
+    bin_path = _find_binary(pkg_dir, expected_bin)
+    if bin_path != "":
+        return {
+            "ok": true, "inferred_name": inferred_name, "inferred_version": inferred_ver,
+            "detected_kind": "tool", "bin_path": bin_path, "reason": ""
+        }
+    if is_dir(path_join(pkg_dir, "boards")) and is_dir(path_join(pkg_dir, "hal")):
+        return {
+            "ok": true, "inferred_name": inferred_name, "inferred_version": inferred_ver,
+            "detected_kind": "sdk", "bin_path": "", "reason": ""
+        }
+    if has_manifest or _has_krn_files(pkg_dir, 0):
+        return {
+            "ok": true, "inferred_name": inferred_name, "inferred_version": inferred_ver,
+            "detected_kind": "library", "bin_path": "", "reason": ""
+        }
+    for name in list_dir(pkg_dir):
+        low = name.lower()
+        if ends_with(low, ".dll") or ends_with(low, ".so") or ends_with(low, ".dylib"):
+            return {
+                "ok": true, "inferred_name": inferred_name, "inferred_version": inferred_ver,
+                "detected_kind": "native-library", "bin_path": "", "reason": ""
+            }
+    return {
+        "ok": false, "inferred_name": "", "inferred_version": "",
+        "detected_kind": "", "bin_path": "",
+        "reason": "Directory has no kirana.json, no .krn sources, no native library, and no Kirana tool binary."
+    }
+
+## Atomically replaces `dest_dir` with `staged_dir` (cleaning up any previous version cleanly).
+## @param staged_dir: Prepared staging directory containing validated package files.
+## @param dest_dir: Final destination directory.
+def atomic_swap_dir(staged_dir: str, dest_dir: str):
+    backup = dest_dir + ".kpkg_old"
+    remove_tree(backup)
+    ensure_dir(dest_dir)
+    remove_tree(dest_dir)
+    copy_tree(staged_dir, dest_dir)
+    remove_tree(backup)

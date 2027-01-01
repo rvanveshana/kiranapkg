@@ -1,0 +1,8 @@
+dist/
+site/
+.kirana/
+*.exe
+*.obj
+*.pdb
+*.tmp
+_test_tmp/

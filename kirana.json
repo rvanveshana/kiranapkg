@@ -1,0 +1,12 @@
+{
+  "name": "kiranapkg",
+  "version": "0.1.0",
+  "description": "Official KiranaLang package manager (kpkg) supporting curated registry, GitHub, Git URLs, direct archives, and local path packages.",
+  "entry": "src/main.krn",
+  "paths": {
+    "src": "src",
+    "tests": "tests",
+    "deps": ".kirana/deps",
+    "devDeps": ".kirana/dev_deps"
+  }
+}
