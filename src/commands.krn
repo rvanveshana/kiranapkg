@@ -1,8 +1,9 @@
 # kirana: language=en
 ## kiranapkg.commands — High-Level Implementation of All `kpkg` Subcommands.
 ##
-## Every command returns a consistent result dictionary `{ok, command, data, diagnostics}`
-## so terminal formatting and `--json` mode share one clean code path.
+## Implements every `kpkg` subcommand (`init`, `search`, `add`, `sync`, `update`, `remove`,
+## `list`, `doctor`, `cache`, `version`) returning a uniform result envelope
+## `{ok, command, version, data, diagnostics}` shared by terminal output and `--json` mode.
 
 from kirana.sys import platform, arch
 from kirana.files import exists, is_dir, is_file, list_dir, path_join, file_size
@@ -22,7 +23,17 @@ from lockfile import (
 from installer import install_package, load_global_index, save_global_index
 from strutil import starts_with
 
-## Current KiranaPkg CLI version string.
+## Returns the current KiranaPkg (`kpkg`) semantic version string.
+##
+## Included in every command's JSON envelope under `"version"` and printed by
+## `kpkg version`.
+## @returns Version string (e.g., `"0.1.0"`).
+## @example Reading the CLI version programmatically
+## ```kirana
+## from commands import kpkg_version
+##
+## ver = kpkg_version()  # "0.1.0"
+## ```
 def kpkg_version() -> str:
     return "0.1.0"
 
@@ -35,10 +46,32 @@ def _make_result(cmd: str, ok: bool, data: dict, diag) -> dict:
         "diagnostics": diag.to_dict()
     }
 
-## Executes `kpkg init [name]` to create a starter `kirana.json`.
-## @param opts: Parsed CLI options dict.
-## @param diag: `DiagLog` instance.
-## @returns Structured command result dict.
+## Executes `kpkg init [name]` to create a starter `kirana.json` in `opts["dir"]`.
+##
+## Uses `opts["args"][0]` as the project name when provided, or infers the directory
+## basename otherwise. Preserves an existing `kirana.json` with `W_MANIFEST_EXISTS` unless
+## `opts["force"]` is `true`.
+## @param opts: Parsed CLI options dict (`args`, `dir`, `force`, `json`).
+## @param diag: `DiagLog` instance for info, warning, and write error diagnostics.
+## @returns Command envelope `{ok, command: "init", version, data, diagnostics}`.
+## @see init_manifest
+## @example Initializing a new project directory
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_init
+##
+## diag = DiagLog(true)
+## res = cmd_init({"args": ["hello-app"], "dir": "./hello-app", "force": false, "json": true}, diag)
+## # res["ok"] == true, res["data"]["created"] == true
+## ```
+## @example Overwriting an existing manifest with `--force`
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_init
+##
+## diag = DiagLog(true)
+## res = cmd_init({"args": ["hello-app"], "dir": "./hello-app", "force": true, "json": true}, diag)
+## ```
 def cmd_init(opts: dict, diag) -> dict:
     args = opts["args"]
     proj_name = str(args[0]) if args.length() >= 1 else ""
@@ -46,9 +79,32 @@ def cmd_init(opts: dict, diag) -> dict:
     return _make_result("init", res["ok"], res, diag)
 
 ## Executes `kpkg search [query]` across the official catalog and configured custom registries.
-## @param opts: Parsed CLI options dict.
+##
+## Reads optional `"registries"` from `kirana.json` in `opts["dir"]` (if present) and
+## `KPKG_REGISTRY_URL`, skips remote registry fetches when `opts["offline"]` is `true`,
+## and emits `W_NO_MATCHES` in terminal mode when `query` matches zero packages.
+## @param opts: Parsed CLI options dict (`args`, `dir`, `offline`, `json`).
 ## @param diag: `DiagLog` instance.
-## @returns Structured command result dict containing matching `packages`.
+## @returns Command envelope with `data: {query, packages}`.
+## @see load_catalog
+## @see search_catalog
+## @example Searching for embedded packages in JSON mode
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_search
+##
+## diag = DiagLog(true)
+## res = cmd_search({"args": ["embedded"], "dir": ".", "offline": true, "json": true}, diag)
+## # res["data"]["packages"] contains kirana-embedded
+## ```
+## @example Listing all catalog entries without a filter
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_search
+##
+## diag = DiagLog(true)
+## res = cmd_search({"args": [], "dir": ".", "offline": true, "json": true}, diag)
+## ```
 def cmd_search(opts: dict, diag) -> dict:
     man = load_manifest(str(opts["dir"]), diag, false)
     regs = get_registries(man["data"]) if man["ok"] else []
@@ -72,10 +128,46 @@ def cmd_search(opts: dict, diag) -> dict:
                 print("    " + str(m["desc"]))
     return _make_result("search", true, {"query": query, "packages": matches}, diag)
 
-## Executes `kpkg add <spec>` to install a package into project or global scope.
-## @param opts: Parsed CLI options dict.
+## Executes `kpkg add <spec>` (or alias `install`) into project or global scope.
+##
+## Scope selection rules:
+## - `-g` / `--global` always installs globally under `<kpkg_home>/global/`.
+## - `-D` / `--dev` always installs into project `.kirana/dev_deps/` and `devDependencies`.
+## - If neither flag is set and no `kirana.json` exists in `opts["dir"]`, official packages
+##   whose `default_scope` is `"global"` install globally automatically; all other project
+##   installs fail with `E_NO_MANIFEST`.
+##
+## On project installs, writes a caret constraint (`^<version>`) for `latest` registry specs
+## (or preserves the explicit range/URL/path spec) into `kirana.json` and locks the exact
+## tag, URL, asset name, and SHA-256 digest in `kirana.lock`.
+## @param opts: Parsed CLI options dict (`args`, `dir`, `global`, `dev`, `alias`, `offline`,
+##   `force`, `json`).
 ## @param diag: `DiagLog` instance.
-## @returns Structured command result dict.
+## @returns Command envelope with installed package metadata in `data`.
+## @see install_package
+## @example Adding a local path dependency to a project
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_add
+##
+## diag = DiagLog(true)
+## res = cmd_add({
+##     "args": ["path:../shared-lib"], "dir": "./my-app", "global": false,
+##     "dev": false, "alias": "", "json": true, "offline": true, "force": false
+## }, diag)
+## ```
+## @example Installing a global tool or dev dependency
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_add
+##
+## diag = DiagLog(true)
+## # Global CLI tool:
+## cmd_add({
+##     "args": ["kiranalint"], "dir": ".", "global": true, "dev": false,
+##     "alias": "", "json": true, "offline": false, "force": false
+## }, diag)
+## ```
 def cmd_add(opts: dict, diag) -> dict:
     if opts["args"].length() == 0:
         diag.err(
@@ -154,11 +246,35 @@ def cmd_add(opts: dict, diag) -> dict:
             save_lockfile(proj_dir, lck["data"], diag)
     return _make_result("add", true, res, diag)
 
-## Executes `kpkg sync` (or `kpkg update`) to reconcile project dependencies from `kirana.json`.
-## @param opts: Parsed CLI options dict.
+## Executes `kpkg sync` or `kpkg update` to reconcile all dependencies in `kirana.json`.
+##
+## Iterates both `"dependencies"` and `"devDependencies"`, installing each into
+## `.kirana/deps/<name>` or `.kirana/dev_deps/<name>` respectively:
+## - `is_update = false` (`kpkg sync`): passes any 64-char locked SHA-256 from `kirana.lock`
+##   as `pinned_sha` so tampered or altered archives abort with `E_CHECKSUM`.
+## - `is_update = true` (`kpkg update`): clears `pinned_sha` and sets `force = true` to
+##   resolve the newest versions satisfying the ranges in `kirana.json` and refresh `kirana.lock`.
+## @param opts: Parsed CLI options dict (`dir`, `offline`, `force`, `json`).
 ## @param diag: `DiagLog` instance.
-## @param is_update: When `true`, resolves latest matching versions instead of honoring pinned digests.
-## @returns Structured command result dict.
+## @param is_update: When `true`, behaves as `kpkg update`; when `false`, as `kpkg sync`.
+## @returns Command envelope with `data: {installed: [...]}`.
+## @see load_lockfile
+## @example Restoring locked dependencies offline in CI
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_sync
+##
+## diag = DiagLog(true)
+## res = cmd_sync({"args": [], "dir": "./my-app", "json": true, "offline": true, "force": false}, diag, false)
+## ```
+## @example Updating packages to the latest compatible versions
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_sync
+##
+## diag = DiagLog(true)
+## res = cmd_sync({"args": [], "dir": "./my-app", "json": true, "offline": false, "force": false}, diag, true)
+## ```
 def cmd_sync(opts: dict, diag, is_update: bool = false) -> dict:
     proj_dir = str(opts["dir"])
     man = load_manifest(proj_dir, diag, true)
@@ -223,10 +339,33 @@ def cmd_sync(opts: dict, diag, is_update: bool = false) -> dict:
         save_lockfile(proj_dir, lck["data"], diag)
     return _make_result("update" if is_update else "sync", not diag.has_errors(), {"installed": installed}, diag)
 
-## Executes `kpkg remove <name>` from project or global scope.
-## @param opts: Parsed CLI options dict.
+## Executes `kpkg remove <name>` (or alias `rm`) from project or global scope.
+##
+## In global mode (`opts["global"] == true`), deletes the package's global binary (if any),
+## removes `<kpkg_home>/global/<name>/`, and updates `installed.json`. In project mode,
+## removes `<name>` from `kirana.json` (`dependencies` and `devDependencies`), deletes both
+## `.kirana/deps/<name>` and `.kirana/dev_deps/<name>`, and prunes `kirana.lock`.
+## Removing an uninstalled package emits `W_NOT_INSTALLED` and returns `ok: true, removed: false`.
+## @param opts: Parsed CLI options dict (`args`, `dir`, `global`, `json`).
 ## @param diag: `DiagLog` instance.
-## @returns Structured command result dict.
+## @returns Command envelope with `data: {removed, name, scope}`.
+## @example Removing a project dependency
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_remove
+##
+## diag = DiagLog(true)
+## res = cmd_remove({"args": ["kiranavec"], "dir": "./my-app", "global": false, "json": true}, diag)
+## # res["data"]["removed"] == true
+## ```
+## @example Removing a globally installed tool
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_remove
+##
+## diag = DiagLog(true)
+## res = cmd_remove({"args": ["kiranalint"], "dir": ".", "global": true, "json": true}, diag)
+## ```
 def cmd_remove(opts: dict, diag) -> dict:
     if opts["args"].length() == 0:
         diag.err(
@@ -281,10 +420,23 @@ def cmd_remove(opts: dict, diag) -> dict:
     diag.info("Removed project package '" + name + "'.")
     return _make_result("remove", true, {"removed": true, "name": name, "scope": "project"}, diag)
 
-## Executes `kpkg list [-g]` to inspect installed project and/or global packages.
-## @param opts: Parsed CLI options dict.
+## Executes `kpkg list [-g]` (or alias `ls`) to inspect project and global packages.
+##
+## Cross-references `kirana.json`, `kirana.lock`, and `.kirana/deps` / `.kirana/dev_deps`
+## on disk so missing project dependencies are flagged with `installed: false`. Always
+## populates both `project` and `global` maps in the JSON `data` payload regardless of `-g`.
+## @param opts: Parsed CLI options dict (`dir`, `global`, `json`).
 ## @param diag: `DiagLog` instance.
-## @returns Structured command result dict.
+## @returns Command envelope with `data: {home, bin_dir, project, global}`.
+## @example Listing project and global packages in JSON mode
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_list
+##
+## diag = DiagLog(true)
+## res = cmd_list({"args": [], "dir": "./my-app", "global": false, "json": true}, diag)
+## # res["data"]["project"] and res["data"]["global"] hold package maps
+## ```
 def cmd_list(opts: dict, diag) -> dict:
     proj_dir = str(opts["dir"])
     global_pkgs = load_global_index()
@@ -333,10 +485,26 @@ def cmd_list(opts: dict, diag) -> dict:
         "global": global_pkgs
     }, diag)
 
-## Executes `kpkg doctor` to verify environment tools, PATH, manifest/lockfile drift, and cache health.
-## @param opts: Parsed CLI options dict.
+## Executes `kpkg doctor` to audit required tools, `PATH`, and manifest/lockfile drift.
+##
+## Checks three external tools (`kirana`, `tar`, `git`) with a 5-second timeout each
+## (`W_MISSING_TOOL`), checks whether `<kpkg_home>/bin` is on `PATH` (`W_NOT_IN_PATH`),
+## and if `kirana.json` exists in `opts["dir"]`, compares it against `kirana.lock`
+## (`W_LOCK_DRIFT`). Findings are warnings rather than hard errors unless `kirana.json`
+## or `kirana.lock` fails JSON parsing.
+## @param opts: Parsed CLI options dict (`dir`, `json`).
 ## @param diag: `DiagLog` instance.
-## @returns Structured diagnostic report dict.
+## @returns Command envelope with `data: {platform, arch, home, bin_dir, bin_in_path, tools, drift}`.
+## @see detect_lock_drift
+## @example Running an environment health check in CI
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_doctor
+##
+## diag = DiagLog(true)
+## rep = cmd_doctor({"args": [], "dir": ".", "json": true}, diag)
+## # rep["data"]["bin_in_path"], rep["data"]["tools"], rep["data"]["drift"]
+## ```
 def cmd_doctor(opts: dict, diag) -> dict:
     checks = []
     tools = [
@@ -385,10 +553,33 @@ def cmd_doctor(opts: dict, diag) -> dict:
         "drift": drift
     }, diag)
 
-## Executes `kpkg cache [list|clean]` to inspect or purge the shared download cache.
-## @param opts: Parsed CLI options dict.
+## Executes `kpkg cache [list|clean]` to inspect or purge the shared archive cache.
+##
+## Defaults to `"list"` when no subcommand is passed, reporting each cached filename, byte
+## size, and cumulative `total_bytes`. `"clean"` deletes `<kpkg_home>/cache/` recursively.
+## Any other subcommand emits `E_UNKNOWN_SUBCMD` and returns `ok: false`.
+## @param opts: Parsed CLI options dict (`args`, `json`).
 ## @param diag: `DiagLog` instance.
-## @returns Structured command result dict.
+## @returns Command envelope with `data` containing `action`, `cache_dir`, and (for `list`)
+##   `files` and `total_bytes`.
+## @example Listing cached archives and purging the cache
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_cache
+##
+## diag = DiagLog(true)
+## listed = cmd_cache({"args": ["list"], "json": true}, diag)
+## cleaned = cmd_cache({"args": ["clean"], "json": true}, diag)
+## ```
+## @example Handling an invalid cache subcommand
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_cache
+##
+## diag = DiagLog(true)
+## bad = cmd_cache({"args": ["prune"], "json": true}, diag)
+## # bad["ok"] == false, diag.items[0]["code"] == "E_UNKNOWN_SUBCMD"
+## ```
 def cmd_cache(opts: dict, diag) -> dict:
     sub = str(opts["args"][0]) if opts["args"].length() >= 1 else "list"
     cdir = cache_dir()
@@ -420,10 +611,21 @@ def cmd_cache(opts: dict, diag) -> dict:
         "action": "list", "cache_dir": cdir, "files": files, "total_bytes": total_bytes
     }, diag)
 
-## Executes `kpkg version` to report version and host environment metadata.
-## @param opts: Parsed CLI options dict.
+## Executes `kpkg version` (or `-v`/`--version`) to report CLI version and host metadata.
+##
+## Reports `version`, `platform`, `arch`, and active `home` (`kpkg_home()`).
+## @param opts: Parsed CLI options dict (`json`).
 ## @param diag: `DiagLog` instance.
-## @returns Structured command result dict.
+## @returns Command envelope with `data: {version, platform, arch, home}`.
+## @example Querying version and active KPKG_HOME in JSON mode
+## ```kirana
+## from diag import DiagLog
+## from commands import cmd_version
+##
+## diag = DiagLog(true)
+## res = cmd_version({"args": [], "json": true}, diag)
+## # res["data"]["version"] == "0.1.0"
+## ```
 def cmd_version(opts: dict, diag) -> dict:
     info = {
         "version": kpkg_version(),

@@ -1,14 +1,47 @@
 # kirana: language=en
 ## kiranapkg.diag — Structured Human-Readable Diagnostics (ERROR, WARN, INFO & Actionable Hints).
 ##
-## Ensures every user-facing failure, warning, or informational step prints a clear code,
-## plain-English explanation, optional technical detail, and an actionable `hint:` line,
-## while also collecting structured records for `--json` output.
+## Provides a unified diagnostic collector used across every `kpkg` subcommand. In interactive
+## terminal mode, messages stream immediately with stable codes (`[ERROR E_...]`,
+## `[WARN W_...]`, `[INFO]`), optional low-level `detail:` lines, and actionable `hint:` lines.
+## In `--json` mode, terminal prints are suppressed and all records are returned via `to_dict()`.
 
 ## Diagnostic collector and terminal printer shared across all `kpkg` commands.
+##
+## Tracks separate counters (`error_count`, `warn_count`, `info_count`) and appends each
+## event to `items` as a structured dictionary `{level, code, message, detail, hint}`.
+## Pass one `DiagLog` instance through manifest, registry, and installer calls so callers
+## can inspect `has_errors()` or serialize the entire run for IDE and CI consumers.
+## @example Collecting diagnostics in human terminal mode
+## ```kirana
+## from diag import DiagLog, format_summary_line
+##
+## diag = DiagLog(false)
+## diag.info("Resolving kiranavec@^0.1.0...")
+## diag.warn("W_NO_CHECKSUM", "Missing SHA256SUMS.txt.", "Pinning computed digest.")
+## print(format_summary_line(diag, "Installed kiranavec@v0.1.1"))
+## ```
+## @example Silent collection for `--json` command output
+## ```kirana
+## from diag import DiagLog
+##
+## diag = DiagLog(true)
+## diag.err("E_NO_MANIFEST", "No kirana.json found.", "Run 'kpkg init' first.")
+## payload = {"ok": not diag.has_errors(), "diagnostics": diag.to_dict()}
+## ```
 class DiagLog:
-    ## Initializes a new `DiagLog`.
-    ## @param json_mode: When `true`, suppresses plain terminal prints and stores records for JSON.
+    ## Initializes a new `DiagLog` with zero recorded events.
+    ##
+    ## When `json_mode` is `true`, calls to `info()`, `warn()`, and `err()` record items
+    ## in memory without writing to `stdout`, keeping JSON output strictly valid.
+    ## @param json_mode: Suppresses terminal output when `true` (default `false`).
+    ## @example Creating interactive vs. JSON-mode loggers
+    ## ```kirana
+    ## from diag import DiagLog
+    ##
+    ## tty_log = DiagLog()       # prints [INFO]/[WARN]/[ERROR] to stdout
+    ## json_log = DiagLog(true)  # buffers records silently for JSON encoding
+    ## ```
     def __init__(json_mode: bool = false):
         self.json_mode = json_mode
         self.items = []
@@ -16,9 +49,26 @@ class DiagLog:
         self.warn_count = 0
         self.info_count = 0
 
-    ## Records and optionally prints an informational message (`[INFO]`).
+    ## Records an informational progress message (`[INFO]`) and prints it unless in JSON mode.
+    ##
+    ## Informational records always carry diagnostic code `"I000"` and an empty `detail`
+    ## field. Supply `hint` when a successful action has a useful follow-up step.
     ## @param msg: Human-readable progress or status message.
-    ## @param hint: Optional helpful follow-up tip (default `""`).
+    ## @param hint: Optional follow-up suggestion printed beneath the message (default `""`).
+    ## @example Recording a simple status update
+    ## ```kirana
+    ## from diag import DiagLog
+    ##
+    ## diag = DiagLog(false)
+    ## diag.info("Using cached archive: kiranavec-v0.1.1-kiranavec.tar.gz")
+    ## ```
+    ## @example Recording an info message with a next-step hint
+    ## ```kirana
+    ## from diag import DiagLog
+    ##
+    ## diag = DiagLog(false)
+    ## diag.info("Created kirana.json for project 'app'.", "Add packages with: kpkg add kiranavec")
+    ## ```
     def info(msg: str, hint: str = ""):
         self.info_count = self.info_count + 1
         self.items.append({
@@ -33,11 +83,33 @@ class DiagLog:
             if hint != "":
                 print("        hint: " + hint)
 
-    ## Records and optionally prints a warning with a diagnostic code and actionable hint (`[WARN]`).
-    ## @param code: Stable warning code (e.g., `"W_NO_CHECKSUM"`).
-    ## @param msg: Plain-English explanation of the warning.
-    ## @param hint: Actionable suggestion for the user (default `""`).
-    ## @param detail: Optional low-level context (default `""`).
+    ## Records a non-fatal warning (`[WARN <code>]`) with an optional detail and hint.
+    ##
+    ## Warnings increment `warn_count` without causing `has_errors()` to become `true`,
+    ## allowing the enclosing command to exit with status `0`.
+    ## @param code: Stable warning identifier (e.g., `"W_NO_CHECKSUM"`, `"W_LOCK_DRIFT"`).
+    ## @param msg: Plain-English explanation of the condition.
+    ## @param hint: Actionable remediation tip for the user (default `""`).
+    ## @param detail: Optional low-level network, OS, or parser detail (default `""`).
+    ## @example Reporting a PATH warning
+    ## ```kirana
+    ## from diag import DiagLog
+    ##
+    ## diag = DiagLog(false)
+    ## diag.warn("W_NOT_IN_PATH", "Global bin directory is not on PATH.", "Add ~/.local/kirana/bin to PATH.")
+    ## ```
+    ## @example Reporting a custom registry failure with technical detail
+    ## ```kirana
+    ## from diag import DiagLog
+    ##
+    ## diag = DiagLog(true)
+    ## diag.warn(
+    ##     "W_REGISTRY_UNREACHABLE",
+    ##     "Could not reach custom registry.",
+    ##     "Pass --offline to skip remote registry lookups.",
+    ##     "connection timed out"
+    ## )
+    ## ```
     def warn(code: str, msg: str, hint: str = "", detail: str = ""):
         self.warn_count = self.warn_count + 1
         self.items.append({
@@ -54,11 +126,33 @@ class DiagLog:
             if hint != "":
                 print("        hint:   " + hint)
 
-    ## Records and optionally prints an error with a diagnostic code and actionable hint (`[ERROR]`).
-    ## @param code: Stable error code (e.g., `"E_CHECKSUM"`).
+    ## Records a fatal error (`[ERROR <code>]`) with an actionable hint and optional detail.
+    ##
+    ## Increments `error_count`, which causes `has_errors()` to return `true` and signals
+    ## command wrappers to fail with exit code `1` (or `2` for CLI usage errors).
+    ## @param code: Stable error identifier (e.g., `"E_CHECKSUM"`, `"E_NO_MANIFEST"`).
     ## @param msg: Plain-English explanation of what failed.
-    ## @param hint: Concrete next step the user can take (default `""`).
-    ## @param detail: Optional underlying OS/HTTP/parser error text (default `""`).
+    ## @param hint: Concrete next step the user can take to recover (default `""`).
+    ## @param detail: Optional underlying OS, HTTP, or JSON parser error (default `""`).
+    ## @example Reporting a checksum mismatch
+    ## ```kirana
+    ## from diag import DiagLog
+    ##
+    ## diag = DiagLog(false)
+    ## diag.err(
+    ##     "E_CHECKSUM",
+    ##     "SHA-256 verification failed.",
+    ##     "Re-run with --force to download a fresh copy.",
+    ##     "expected=aaa... actual=bbb..."
+    ## )
+    ## ```
+    ## @example Reporting a missing argument without low-level detail
+    ## ```kirana
+    ## from diag import DiagLog
+    ##
+    ## diag = DiagLog(true)
+    ## diag.err("E_MISSING_ARG", "Missing package specifier.", "Example: kpkg add kiranavec")
+    ## ```
     def err(code: str, msg: str, hint: str = "", detail: str = ""):
         self.error_count = self.error_count + 1
         self.items.append({
@@ -75,13 +169,38 @@ class DiagLog:
             if hint != "":
                 print("        hint:   " + hint)
 
-    ## Reports whether any errors have been recorded.
-    ## @returns `true` if `error_count > 0`.
+    ## Reports whether one or more errors have been recorded on this logger.
+    ##
+    ## Warnings and informational messages do not affect the return value.
+    ## @returns `true` if `error_count > 0`; `false` otherwise.
+    ## @example Checking error state after a multi-step operation
+    ## ```kirana
+    ## from diag import DiagLog
+    ##
+    ## diag = DiagLog(true)
+    ## diag.warn("W_NO_CHECKSUM", "No upstream checksum.", "Pinning locally.")
+    ## diag.has_errors()  # false
+    ## diag.err("E_EXTRACT", "Archive extraction failed.", "Verify archive integrity.")
+    ## diag.has_errors()  # true
+    ## ```
     def has_errors() -> bool:
         return self.error_count > 0
 
-    ## Returns a JSON-ready summary dictionary of all collected diagnostics.
-    ## @returns Dict with `errors`, `warnings`, `infos`, and `items`.
+    ## Serializes all collected counters and diagnostic records into a JSON-ready dictionary.
+    ##
+    ## The returned dictionary matches the `"diagnostics"` field emitted by every `kpkg`
+    ## command under `--json`: `{errors, warnings, infos, items}`.
+    ## @returns Dict with integer counts (`errors`, `warnings`, `infos`) and `items` list.
+    ## @example Inspecting structured diagnostics in tests or JSON handlers
+    ## ```kirana
+    ## from diag import DiagLog
+    ##
+    ## diag = DiagLog(true)
+    ## diag.info("Checking lockfile...")
+    ## diag.warn("W_LOCK_DRIFT", "Lockfile out of date.", "Run 'kpkg sync'.")
+    ## snap = diag.to_dict()
+    ## # snap["errors"] == 0, snap["warnings"] == 1, snap["infos"] == 1
+    ## ```
     def to_dict() -> dict:
         return {
             "errors": self.error_count,
@@ -90,10 +209,34 @@ class DiagLog:
             "items": self.items
         }
 
-## Formats a concise one-line summary string for terminal command completion.
-## @param diag: Populated `DiagLog` instance.
+## Formats a concise one-line status summary for terminal command completion.
+##
+## Chooses `"FAILED"` when `diag.error_count > 0`, `"OK (with warnings)"` when only
+## warnings were recorded, or `"OK"` otherwise, followed by `action_summary` and counts.
+## @param diag: Populated `DiagLog` instance to summarize.
 ## @param action_summary: Short completion label (e.g., `"Installed kiranalint@v0.6.1"`).
-## @returns Formatted summary line.
+## @returns Formatted summary line ready for printing.
+## @example Formatting a clean success summary
+## ```kirana
+## from diag import DiagLog, format_summary_line
+##
+## diag = DiagLog(true)
+## line = format_summary_line(diag, "Synced 3 packages")
+## # "kpkg OK: Synced 3 packages | 0 error(s), 0 warning(s)"
+## ```
+## @example Formatting a warning or failure summary
+## ```kirana
+## from diag import DiagLog, format_summary_line
+##
+## diag = DiagLog(true)
+## diag.warn("W_NOT_IN_PATH", "bin dir missing from PATH.")
+## format_summary_line(diag, "Installed kiranalint")
+## # "kpkg OK (with warnings): Installed kiranalint | 0 error(s), 1 warning(s)"
+##
+## diag.err("E_CHECKSUM", "Digest mismatch.")
+## format_summary_line(diag, "Install aborted")
+## # "kpkg FAILED: Install aborted | 1 error(s), 1 warning(s)"
+## ```
 def format_summary_line(diag: DiagLog, action_summary: str) -> str:
     status = "OK"
     if diag.error_count > 0:

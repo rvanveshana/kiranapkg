@@ -1,9 +1,10 @@
 # kirana: language=en
 ## kiranapkg.archive — SHA-256 Hashing, Zip-Slip Inspection, Safe Extraction & Package Validation.
 ##
-## Guarantees every downloaded or local archive is verified for cryptographic integrity
-## (`SHA256SUMS.txt`), scanned for path traversal (`..`, absolute paths, drive letters)
-## BEFORE extraction, and validated as a real KiranaLang package/tool/SDK.
+## Guarantees that every downloaded or local archive is verified for cryptographic integrity
+## (`SHA256SUMS.txt`), scanned for Zip-Slip path traversal (`..`, absolute paths, `~`, drive
+## letters) BEFORE a single file is written, extracted safely with single-root unwrapping,
+## and validated as a real KiranaLang package, CLI tool, native library, or embedded SDK.
 
 from kirana.sys import platform
 from kirana.files import is_dir, is_file, list_dir, path_join, read_text
@@ -11,9 +12,30 @@ from kirana.json import decode as json_decode
 from paths import ensure_dir, copy_tree, remove_tree, exe_ext, run_os_cmd
 from strutil import starts_with, ends_with, is_hex64
 
-## Computes the lowercase hex SHA-256 digest of `file_path` using built-in OS tools.
-## @param file_path: Local path to the file to hash.
-## @returns Dict with `ok`, `sha256` (64-char lowercase hex), and `error`.
+## Computes the 64-character lowercase hexadecimal SHA-256 digest of `file_path`.
+##
+## Uses built-in OS hashing utilities with automatic fallbacks and a 30-second timeout:
+## - Windows: `certutil -hashfile <file> SHA256`, falling back to PowerShell `Get-FileHash`.
+## - Linux/macOS: `sha256sum <file>`, falling back to `shasum -a 256 <file>`.
+## Returns `ok: false` immediately if `file_path` does not exist or is not a regular file.
+## @param file_path: Local path to an existing regular file.
+## @returns Dict with `ok` (`bool`), `sha256` (64-char lowercase hex or `""`), and `error`.
+## @see parse_sha256sums
+## @example Hashing a downloaded archive
+## ```kirana
+## from archive import compute_sha256
+##
+## res = compute_sha256("./dist/kiranavec.tar.gz")
+## if res["ok"]:
+##     print("SHA-256: " + res["sha256"])
+## ```
+## @example Handling a missing file path
+## ```kirana
+## from archive import compute_sha256
+##
+## res = compute_sha256("./does-not-exist.zip")
+## # res["ok"] == false, res["error"] == "File does not exist: ./does-not-exist.zip"
+## ```
 def compute_sha256(file_path: str) -> dict:
     if not is_file(file_path):
         return {"ok": false, "sha256": "", "error": "File does not exist: " + file_path}
@@ -47,9 +69,29 @@ def compute_sha256(file_path: str) -> dict:
     return {"ok": false, "sha256": "", "error": "sha256sum/shasum unavailable: " + str(res["stderr"])}
 
 ## Extracts the expected SHA-256 hex digest for `asset_name` from a `SHA256SUMS.txt` body.
-## @param sums_text: Contents of `SHA256SUMS.txt`.
-## @param asset_name: Archive filename (e.g., `"kiranalint-windows-x86_64.zip"`).
-## @returns Lowercase 64-char hex digest, or `""` if not listed.
+##
+## Ignores blank lines and `#` comments. Handles standard `sha256sum` formatting including
+## binary-mode `*` prefixes (`<hash> *file.zip`) and leading `./` prefixes
+## (`<hash>  ./file.tar.gz`). Validates that the matched digest is a 64-char hex string.
+## @param sums_text: Raw UTF-8 contents of `SHA256SUMS.txt`.
+## @param asset_name: Exact archive filename to look up (e.g., `"kiranalint-windows-x86_64.zip"`).
+## @returns Lowercase 64-character hex digest string, or `""` if `asset_name` is not listed.
+## @see compute_sha256
+## @example Parsing GNU sha256sum output
+## ```kirana
+## from archive import parse_sha256sums
+##
+## sums = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  demo.tar.gz\n"
+## digest = parse_sha256sums(sums, "demo.tar.gz")
+## missing = parse_sha256sums(sums, "other.tar.gz")  # ""
+## ```
+## @example Handling binary `*` and `./` filename prefixes
+## ```kirana
+## from archive import parse_sha256sums
+##
+## sums = "# release hashes\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *./app.zip\n"
+## parse_sha256sums(sums, "app.zip")  # returns lowercase 64-char hex digest
+## ```
 def parse_sha256sums(sums_text: str, asset_name: str) -> str:
     lines = sums_text.replace("\r", "").split("\n")
     for raw_ln in lines:
@@ -69,9 +111,31 @@ def parse_sha256sums(sums_text: str, asset_name: str) -> str:
             return digest
     return ""
 
-## Checks a single archive member path for Zip-Slip / path traversal hazards.
-## @param entry: Member path string reported inside an archive.
-## @returns `true` if `entry` is safe to extract under a target directory.
+## Checks a single archive member path for Zip-Slip and path traversal hazards.
+##
+## Normalizes backslashes to `/` and rejects any entry that starts with `/` or `~`,
+## includes a Windows drive specifier (`C:` at index 1), or contains any `..` path
+## segment. Empty entries, `"."`, and `"./"` are treated as safe.
+## @param entry: Member path string reported by `tar -tf` or `unzip -Z1`.
+## @returns `true` if `entry` stays strictly inside the target extraction directory.
+## @see inspect_archive_safety
+## @example Accepting relative package entries
+## ```kirana
+## from archive import is_safe_archive_entry
+##
+## is_safe_archive_entry("src/main.krn")    # true
+## is_safe_archive_entry("./kirana.json")   # true
+## ```
+## @example Blocking traversal, absolute paths, and Windows drive letters
+## ```kirana
+## from archive import is_safe_archive_entry
+##
+## is_safe_archive_entry("../evil.sh")              # false
+## is_safe_archive_entry("sub/../../escape.txt")    # false
+## is_safe_archive_entry("/etc/passwd")             # false
+## is_safe_archive_entry("C:\\Windows\\bad.dll")    # false
+## is_safe_archive_entry("~/secret")                # false
+## ```
 def is_safe_archive_entry(entry: str) -> bool:
     e = entry.strip().replace("\\", "/")
     if e == "" or e == "." or e == "./":
@@ -86,8 +150,19 @@ def is_safe_archive_entry(entry: str) -> bool:
             return false
     return true
 
-## Returns the platform-safe `tar` executable (`System32\tar.exe` bsdtar on Windows to avoid GNU tar `D:` host errors).
-## @returns Executable path or `"tar"`.
+## Returns the platform-safe `tar` executable path for archive listing and extraction.
+##
+## On Windows, explicitly resolves `C:\Windows\System32\tar.exe` (bsdtar, built into
+## Windows 10/11) when present. This avoids Git Bash's MSYS/GNU `tar`, which misinterprets
+## Windows drive letters like `D:\...` as remote SSH hosts. On Linux/macOS, returns `"tar"`.
+## @returns Executable path string (`"C:\\Windows\\System32\\tar.exe"` or `"tar"`).
+## @example Packing or inspecting an archive safely on Windows and Unix
+## ```kirana
+## from archive import tar_bin
+## from paths import run_os_cmd
+##
+## res = run_os_cmd([tar_bin(), "-tf", "demo.tar.gz"], 15000)
+## ```
 def tar_bin() -> str:
     if platform() == "windows":
         win_tar = "C:\\Windows\\System32\\tar.exe"
@@ -95,9 +170,23 @@ def tar_bin() -> str:
             return win_tar
     return "tar"
 
-## Lists entries inside a `.tar.gz`, `.tgz`, or `.zip` archive and rejects any unsafe member paths.
+## Inspects every member path in a `.tar.gz`, `.tgz`, or `.zip` archive before extraction.
+##
+## Runs `tar -tf` (falling back to `unzip -Z1` for `.zip` archives if `tar` fails) and
+## passes each member through `is_safe_archive_entry()`. Fails immediately on the first
+## unsafe entry (populating `unsafe_entry`) or if the archive contains zero entries.
 ## @param archive_path: Local path to the archive file.
-## @returns Dict with `ok`, `entries`, `unsafe_entry`, and `error`.
+## @returns Dict with `ok`, `entries` (list of member paths), `unsafe_entry`, and `error`.
+## @see is_safe_archive_entry
+## @see extract_archive
+## @example Auditing an archive before extracting
+## ```kirana
+## from archive import inspect_archive_safety
+##
+## audit = inspect_archive_safety("./cache/demo.tar.gz")
+## if not audit["ok"]:
+##     print("Blocked: " + audit["error"])
+## ```
 def inspect_archive_safety(archive_path: str) -> dict:
     res = run_os_cmd([tar_bin(), "-tf", archive_path], 30000)
     if not res["ok"] and ends_with(archive_path.lower(), ".zip"):
@@ -123,10 +212,26 @@ def inspect_archive_safety(archive_path: str) -> dict:
         return {"ok": false, "entries": [], "unsafe_entry": "", "error": "Archive is empty."}
     return {"ok": true, "entries": entries, "unsafe_entry": "", "error": ""}
 
-## Safely extracts a verified `.tar.gz`, `.tgz`, or `.zip` archive into `dest_dir`.
-## @param archive_path: Path to the local archive.
-## @param dest_dir: Clean target directory for extraction.
-## @returns Dict with `ok`, `root_dir` (unwrapped if single top-level dir), and `error`.
+## Safely extracts a `.tar.gz`, `.tgz`, or `.zip` archive into a clean `dest_dir`.
+##
+## Runs `inspect_archive_safety()` first and aborts before creating or modifying `dest_dir`
+## if any traversal entry is found. After extracting via `tar -xf` (with `unzip -q -o`
+## fallback for `.zip`), automatically unwraps a single top-level wrapper directory (such
+## as GitHub's `owner-repo-<sha>/`) unless that directory is a reserved package subfolder
+## (`src`, `lib`, `boards`, `bin`, `include`, or `arch`).
+## @param archive_path: Path to the local archive file.
+## @param dest_dir: Target extraction directory (wiped and recreated cleanly).
+## @returns Dict with `ok`, `root_dir` (unwrapped package root), `unsafe_entry`, and `error`.
+## @see inspect_archive_safety
+## @see validate_kirana_package
+## @example Extracting a GitHub release tarball and locating its root
+## ```kirana
+## from archive import extract_archive
+##
+## ex = extract_archive("./cache/kiranavec.tar.gz", "./staging/kiranavec")
+## if ex["ok"]:
+##     print("Extracted package root: " + ex["root_dir"])
+## ```
 def extract_archive(archive_path: str, dest_dir: str) -> dict:
     check = inspect_archive_safety(archive_path)
     if not check["ok"]:
@@ -181,10 +286,41 @@ def _find_binary(dir_path: str, bin_name: str) -> str:
                 return cand
     return ""
 
-## Validates that an extracted directory is a legitimate KiranaLang package, CLI tool, or SDK.
-## @param pkg_dir: Root directory of the extracted or local package.
-## @param expected_bin: Optional expected CLI binary stem (e.g., `"kiranalint"`).
-## @returns Dict with `ok`, `inferred_name`, `inferred_version`, `detected_kind`, `bin_path`, and `reason`.
+## Validates that `pkg_dir` is a genuine KiranaLang package, CLI tool, native library, or SDK.
+##
+## If `kirana.json` exists, parses it to extract `inferred_name` and `inferred_version`
+## (failing immediately on malformed JSON). Classifies `detected_kind` in priority order:
+## 1. `"tool"` — matching `expected_bin` binary found at root or `bin/`.
+## 2. `"sdk"` — both `boards/` and `hal/` directories present (`kirana-embedded` layout).
+## 3. `"library"` — `kirana.json` present or at least one `.krn` file within depth 2.
+## 4. `"native-library"` — top-level `.dll`, `.so`, or `.dylib` file present.
+##
+## Directories matching none of these checks return `ok: false` with a descriptive `reason`.
+## @param pkg_dir: Root directory of the extracted archive or local `path:` package.
+## @param expected_bin: Optional expected CLI binary stem without `.exe` (default `""`).
+## @returns Dict with `ok`, `inferred_name`, `inferred_version`, `detected_kind`,
+##   `bin_path`, and `reason`.
+## @example Validating a pure-Kirana library directory
+## ```kirana
+## from archive import validate_kirana_package
+##
+## val = validate_kirana_package("./staging/demo-lib", "")
+## # val["ok"] == true, val["detected_kind"] == "library", val["inferred_name"] == "demo-lib"
+## ```
+## @example Validating a CLI tool release with an expected binary
+## ```kirana
+## from archive import validate_kirana_package
+##
+## val = validate_kirana_package("./staging/kiranalint", "kiranalint")
+## # val["ok"] == true, val["detected_kind"] == "tool", val["bin_path"] != ""
+## ```
+## @example Rejecting a non-Kirana folder
+## ```kirana
+## from archive import validate_kirana_package
+##
+## bad = validate_kirana_package("./plain_text_dir", "")
+## # bad["ok"] == false, bad["reason"] explains missing kirana.json / .krn / binary
+## ```
 def validate_kirana_package(pkg_dir: str, expected_bin: str = "") -> dict:
     if not is_dir(pkg_dir):
         return {
@@ -238,9 +374,18 @@ def validate_kirana_package(pkg_dir: str, expected_bin: str = "") -> dict:
         "reason": "Directory has no kirana.json, no .krn sources, no native library, and no Kirana tool binary."
     }
 
-## Atomically replaces `dest_dir` with `staged_dir` (cleaning up any previous version cleanly).
+## Replaces `dest_dir` cleanly with the contents of `staged_dir`.
+##
+## Removes any leftover `.kpkg_old` backup and prior `dest_dir` before copying `staged_dir`
+## into place via `copy_tree()` (which strips `.git` metadata).
 ## @param staged_dir: Prepared staging directory containing validated package files.
-## @param dest_dir: Final destination directory.
+## @param dest_dir: Final destination directory path.
+## @example Promoting a staged package directory into `.kirana/deps`
+## ```kirana
+## from archive import atomic_swap_dir
+##
+## atomic_swap_dir("./staging/demo-lib", "./my-app/.kirana/deps/demo-lib")
+## ```
 def atomic_swap_dir(staged_dir: str, dest_dir: str):
     backup = dest_dir + ".kpkg_old"
     remove_tree(backup)

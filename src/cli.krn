@@ -1,11 +1,32 @@
 # kirana: language=en
 ## kiranapkg.cli — Command-Line Argument Parser & Human-Friendly Usage Help.
+##
+## Parses raw `argv()` tokens into a flat options dictionary and generates the formatted
+## help text displayed for `kpkg`, `kpkg --help`, and CLI usage errors.
 
 from kirana.files import cwd
 from strutil import starts_with
 
-## Returns the formatted CLI help text for `kpkg`.
-## @returns Multi-line usage guide string.
+## Returns the formatted multi-line CLI help text for `kpkg`.
+##
+## Lists all subcommands, the five supported package specifier formats, and every
+## recognized command-line flag. Printed by `main()` on `-h`/`--help`, bare `kpkg`, or
+## following an `E_CLI_USAGE` error in non-JSON mode.
+## @returns Multi-line usage guide string separated by `\n`.
+## @see parse_cli_args
+## @example Printing CLI help in a terminal handler
+## ```kirana
+## from cli import usage_text
+##
+## print(usage_text())
+## ```
+## @example Verifying command documentation in tests
+## ```kirana
+## from cli import usage_text
+##
+## text = usage_text()
+## has_sync = text.find("sync") >= 0  # true
+## ```
 def usage_text() -> str:
     lines = [
         "KiranaPkg (kpkg) — Official KiranaLang Package Manager",
@@ -45,9 +66,43 @@ def usage_text() -> str:
     ]
     return "\n".join(lines)
 
-## Parses raw `argv()` into a structured options dictionary with clear error/hint fields.
+## Parses raw CLI arguments into a structured options dictionary with error and hint fields.
+##
+## Flags may appear before or after the subcommand and positional arguments. The first
+## non-flag token sets `command`, and subsequent non-flag tokens are appended to `args`.
+## Defaults `dir` to `cwd()` and sets `help = true` when no command is supplied.
+## Unknown flags or missing values for `--as`/`--dir` return immediately with non-empty
+## `error` and `hint` fields instead of raising an exception.
 ## @param raw_args: Raw CLI argument list from `kirana.sys.argv()`.
-## @returns Dict of parsed CLI options (`command`, `args`, `global`, `dev`, `alias`, `dir`, `json`, `offline`, `force`).
+## @returns Dict with keys `command`, `args`, `global`, `dev`, `alias`, `dir`, `json`,
+##   `offline`, `force`, `help`, `error`, and `hint`.
+## @note Passing `-v` or `--version` sets `command` to `"version"`, overriding any earlier
+##   positional command token.
+## @see usage_text
+## @example Parsing a global install with JSON output and alias
+## ```kirana
+## from cli import parse_cli_args
+##
+## opts = parse_cli_args(["add", "kiranalint", "-g", "--json", "--as", "klint"])
+## # opts["command"] == "add", opts["global"] == true, opts["alias"] == "klint"
+## ```
+## @example Targeting a specific project directory offline
+## ```kirana
+## from cli import parse_cli_args
+##
+## opts = parse_cli_args(["sync", "--dir", "./services/api", "--offline"])
+## # opts["command"] == "sync", opts["dir"] == "./services/api", opts["offline"] == true
+## ```
+## @example Handling unknown flags and missing flag values
+## ```kirana
+## from cli import parse_cli_args
+##
+## bad_flag = parse_cli_args(["add", "--unknown"])
+## # bad_flag["error"] == "Unknown option '--unknown'."
+##
+## missing_val = parse_cli_args(["add", "https://example.com/a.tar.gz", "--as"])
+## # missing_val["error"] == "Flag '--as' requires a package name value."
+## ```
 def parse_cli_args(raw_args: list) -> dict:
     opts = {
         "command": "",

@@ -1,5 +1,9 @@
 # kirana: language=en
 ## kiranapkg.main — Standalone CLI Entrypoint for KiranaPkg (`kpkg`).
+##
+## Parses process arguments via `cli.parse_cli_args()`, routes commands and short aliases
+## (`install`, `rm`, `ls`) to handlers in `commands.krn`, emits optional `--json` output,
+## and terminates with exit codes `0` (success), `1` (runtime failure), or `2` (CLI usage error).
 
 from kirana.sys import argv, exit
 from kirana.json import encode as json_encode
@@ -10,8 +14,28 @@ from commands import (
     cmd_list, cmd_doctor, cmd_cache, cmd_version
 )
 
-## Dispatches a parsed CLI command and emits either human-friendly diagnostics or strict JSON.
-## @returns `none` (exits with status `0`, `1`, or `2`).
+## Parses `argv()`, dispatches the requested `kpkg` subcommand, and sets the process exit code.
+##
+## Supports all primary commands (`init`, `search`, `add`, `sync`, `update`, `remove`,
+## `list`, `doctor`, `cache`, `version`) plus aliases `install` (`add`), `rm` (`remove`),
+## and `ls` (`list`). Exits with code `2` on invalid flags or unknown commands, `1` when
+## a command returns `ok == false`, and `0` on success (including warning-only runs).
+## @returns `none` on help display or clean completion; calls `exit(1)` or `exit(2)` on error.
+## @note When `--json` is set, prints a single JSON envelope to `stdout` even when exiting
+##   with status `1` or `2`.
+## @see parse_cli_args
+## @example Running kpkg from the Kirana VM during development
+## ```kirana
+## # Invoke via CLI:
+## # kirana run src/main.krn -- search embedded --json
+## # kirana run src/main.krn -- doctor
+## ```
+## @example Building the standalone native kpkg binary
+## ```kirana
+## # Compile native binary with AOT:
+## # kirana build src/main.krn -o dist/kpkg
+## # ./dist/kpkg version --json
+## ```
 def main():
     opts = parse_cli_args(argv())
     diag = DiagLog(opts["json"])

@@ -1,8 +1,9 @@
 # kirana: language=en
 ## kiranapkg.manifest — Project `kirana.json` Reader, Pretty Formatter & Writer.
 ##
-## Reads, validates, updates, and initializes `kirana.json` while preserving all existing
-## fields (`paths`, `embedded`, `registries`, custom metadata) and formatting deterministically.
+## Reads, validates, updates, and initializes project manifests while preserving all
+## user-defined and ecosystem fields (`paths`, `embedded`, `registries`, custom metadata)
+## and writing deterministic 2-space-indented RFC 8259 JSON.
 
 from kirana.files import exists, read_text, write_text, path_join, basename, abs_path
 from kirana.json import decode as json_decode, encode as json_encode
@@ -15,10 +16,28 @@ def _indent_str(level: int) -> str:
         i = i + 1
     return out
 
-## Serializes a Kirana value into 2-space-indented RFC 8259 JSON (zero recursion).
-## @param val: Value (`dict`, `list`, `str`, `int`, `float`, `bool`, or `none`).
-## @param level: Starting indentation depth (typically `0`).
-## @returns Pretty-printed JSON string.
+## Serializes any Kirana value into 2-space-indented RFC 8259 JSON without recursion.
+##
+## Encodes `val` via `kirana.json.encode()` and walks the compact JSON string linearly to
+## insert newlines and 2-space indentation while keeping string literals, escape sequences,
+## and empty containers (`{}` and `[]`) intact. Used to write `kirana.json`, `kirana.lock`,
+## and `<kpkg_home>/global/installed.json`.
+## @param val: Kirana value (`dict`, `list`, `str`, `int`, `float`, `bool`, or `none`).
+## @param level: Initial indentation depth in 2-space units (typically `0`).
+## @returns Pretty-printed JSON string without a trailing newline.
+## @example Pretty-printing a manifest dictionary
+## ```kirana
+## from manifest import format_json_pretty
+##
+## txt = format_json_pretty({"name": "demo", "dependencies": {}}, 0)
+## # Empty objects stay compact: "dependencies": {}
+## ```
+## @example Formatting nested structures with non-zero starting indent
+## ```kirana
+## from manifest import format_json_pretty
+##
+## snippet = format_json_pretty({"kiranavec": "^0.1.0"}, 1)
+## ```
 def format_json_pretty(val, level: int) -> str:
     raw = json_encode(val)
     n = raw.length()
@@ -63,16 +82,52 @@ def format_json_pretty(val, level: int) -> str:
     return "".join(parts)
 
 ## Returns the path to `kirana.json` inside `project_dir`.
-## @param project_dir: Project root directory.
-## @returns Full path to `kirana.json`.
+##
+## Joins `project_dir` and `"kirana.json"` using platform-native path separators without
+## touching the filesystem.
+## @param project_dir: Project root directory path.
+## @returns Full path string pointing to `<project_dir>/kirana.json`.
+## @example Building a manifest path
+## ```kirana
+## from manifest import manifest_path
+##
+## p = manifest_path("./my-app")  # "./my-app/kirana.json" (or backslash on Windows)
+## ```
 def manifest_path(project_dir: str) -> str:
     return path_join(project_dir, "kirana.json")
 
-## Loads and parses `kirana.json` from `project_dir`, reporting clear diagnostics if invalid.
-## @param project_dir: Project root directory.
+## Loads and validates `kirana.json` from `project_dir`.
+##
+## Behavior when `kirana.json` is absent depends on `required`:
+## - `required = false` (default): returns `{ok: true, exists: false, data: {}}` with no error.
+## - `required = true`: emits `E_NO_MANIFEST` on `diag` and returns `ok: false`.
+##
+## When present, verifies readability (`E_MANIFEST_READ`), valid JSON syntax
+## (`E_MANIFEST_PARSE`), and that the root JSON value is an object (`E_MANIFEST_FORMAT`).
+## @param project_dir: Project root directory path.
 ## @param diag: `DiagLog` instance for error reporting.
-## @param required: When `true`, emits `E_NO_MANIFEST` if `kirana.json` does not exist.
-## @returns Dict with `ok`, `exists`, `path`, and `data`.
+## @param required: Emit `E_NO_MANIFEST` when the manifest file is absent (default `false`).
+## @returns Dict with `ok`, `exists`, `path`, and `data` (parsed manifest dict or `{}`).
+## @see save_manifest
+## @example Loading an optional manifest before running `kpkg search`
+## ```kirana
+## from diag import DiagLog
+## from manifest import load_manifest
+##
+## diag = DiagLog(true)
+## man = load_manifest(".", diag, false)
+## # man["ok"] == true even when no kirana.json exists
+## ```
+## @example Requiring a valid manifest for `kpkg sync`
+## ```kirana
+## from diag import DiagLog
+## from manifest import load_manifest
+##
+## diag = DiagLog(true)
+## man = load_manifest("./my-app", diag, true)
+## if not man["ok"]:
+##     print(diag.items[0]["code"])  # E_NO_MANIFEST or E_MANIFEST_PARSE
+## ```
 def load_manifest(project_dir: str, diag, required: bool = false) -> dict:
     p = manifest_path(project_dir)
     if not exists(p):
@@ -114,11 +169,26 @@ def load_manifest(project_dir: str, diag, required: bool = false) -> dict:
         )
         return {"ok": false, "exists": true, "path": p, "data": {}}
 
-## Writes `data` back to `kirana.json` in `project_dir` with deterministic pretty formatting.
-## @param project_dir: Project root directory.
+## Writes `data` to `kirana.json` in `project_dir` with deterministic 2-space formatting.
+##
+## Appends a trailing newline so Git diffs stay clean. Emits `E_MANIFEST_WRITE` on `diag`
+## and returns `false` if the file cannot be written.
+## @param project_dir: Project root directory path.
 ## @param data: Manifest dictionary to serialize.
-## @param diag: `DiagLog` instance for write errors.
-## @returns `true` on success, `false` otherwise.
+## @param diag: `DiagLog` instance for write error reporting.
+## @returns `true` if `kirana.json` was written successfully; `false` otherwise.
+## @see load_manifest
+## @example Updating a manifest after adding a dependency
+## ```kirana
+## from diag import DiagLog
+## from manifest import load_manifest, set_dependency, save_manifest
+##
+## diag = DiagLog(true)
+## man = load_manifest("./my-app", diag, true)
+## if man["ok"]:
+##     set_dependency(man["data"], "kiranavec", "^0.1.0", false)
+##     save_manifest("./my-app", man["data"], diag)
+## ```
 def save_manifest(project_dir: str, data: dict, diag) -> bool:
     p = manifest_path(project_dir)
     try:
@@ -133,12 +203,35 @@ def save_manifest(project_dir: str, data: dict, diag) -> bool:
         )
         return false
 
-## Creates a clean starter `kirana.json` in `project_dir`.
-## @param project_dir: Target project directory.
-## @param proj_name: Optional project name (defaults to directory basename).
+## Creates a starter `kirana.json` in `project_dir` with standard paths and empty dep maps.
+##
+## If `kirana.json` already exists and `force` is `false`, emits `W_MANIFEST_EXISTS` and
+## returns `ok: true, created: false` without modifying the existing file. When `proj_name`
+## is empty, derives the project name from the directory basename (defaulting to
+## `"kirana-app"` if the basename is empty or `"."`).
+## @param project_dir: Target project directory path.
+## @param proj_name: Explicit project name, or `""` to infer from `project_dir`.
 ## @param force: When `true`, overwrites an existing `kirana.json`.
-## @param diag: `DiagLog` instance.
-## @returns Dict with `ok`, `path`, and `name`.
+## @param diag: `DiagLog` instance for status, warning, or write error messages.
+## @returns Dict with `ok`, `path`, `name`, and `created` (`true` if written).
+## @example Initializing a new project manifest
+## ```kirana
+## from diag import DiagLog
+## from manifest import init_manifest
+##
+## diag = DiagLog(true)
+## res = init_manifest("./demo-app", "demo-app", false, diag)
+## # res["ok"] == true, res["created"] == true
+## ```
+## @example Preserving vs. overwriting an existing manifest
+## ```kirana
+## from diag import DiagLog
+## from manifest import init_manifest
+##
+## diag = DiagLog(true)
+## keep = init_manifest("./demo-app", "", false, diag)  # warns W_MANIFEST_EXISTS
+## reset = init_manifest("./demo-app", "demo-app", true, diag)  # overwrites file
+## ```
 def init_manifest(project_dir: str, proj_name: str, force: bool, diag) -> dict:
     p = manifest_path(project_dir)
     if exists(p) and not force:
@@ -172,20 +265,46 @@ def init_manifest(project_dir: str, proj_name: str, force: bool, diag) -> dict:
     diag.info("Created kirana.json for project '" + name + "'.", "Add packages with: kpkg add kiranavec")
     return {"ok": true, "path": p, "name": name, "created": true}
 
-## Extracts the list of custom registry URLs declared in `manifest_data`.
+## Extracts custom registry URLs declared under `"registries"` in `manifest_data`.
+##
+## Returns an empty list if `"registries"` is absent or is not a JSON array.
 ## @param manifest_data: Parsed `kirana.json` dictionary.
-## @returns List of registry URL strings.
+## @returns List of custom registry URL strings (possibly empty).
+## @see load_catalog
+## @example Reading custom registries from a manifest
+## ```kirana
+## from manifest import get_registries
+##
+## regs = get_registries({"registries": ["https://packages.acme.com/registry.json"]})
+## # ["https://packages.acme.com/registry.json"]
+## get_registries({"name": "plain-app"})  # []
+## ```
 def get_registries(manifest_data: dict) -> list:
     regs = manifest_data.get("registries")
     if type(regs) == "list":
         return regs
     return []
 
-## Records or updates a dependency entry in `manifest_data` (`dependencies` or `devDependencies`).
-## @param manifest_data: Mutable parsed `kirana.json` dict.
-## @param pkg_name: Package name key.
-## @param spec_value: Version range or URL specifier string.
-## @param is_dev: When `true`, writes to `devDependencies`; otherwise `dependencies`.
+## Inserts or updates a dependency entry inside `manifest_data` in place.
+##
+## Writes to `"devDependencies"` when `is_dev` is `true`, or `"dependencies"` otherwise.
+## Initializes the target section to an empty dict if it is missing or not a dict.
+## Does not write to disk; call `save_manifest()` afterward to persist changes.
+## @param manifest_data: Mutable parsed `kirana.json` dictionary.
+## @param pkg_name: Package name key to insert or update.
+## @param spec_value: SemVer range or source specifier string (e.g., `"^0.1.0"`, `"path:../lib"`).
+## @param is_dev: When `true`, updates `devDependencies`; otherwise updates `dependencies`.
+## @see remove_dependency
+## @example Adding runtime and development dependencies
+## ```kirana
+## from manifest import set_dependency
+##
+## data = {"name": "app"}
+## set_dependency(data, "kiranavec", "^0.1.1", false)
+## set_dependency(data, "kiranareport", "^0.6.1", true)
+## # data["dependencies"]["kiranavec"] == "^0.1.1"
+## # data["devDependencies"]["kiranareport"] == "^0.6.1"
+## ```
 def set_dependency(manifest_data: dict, pkg_name: str, spec_value: str, is_dev: bool):
     section = "devDependencies" if is_dev else "dependencies"
     deps = manifest_data.get(section)
@@ -194,10 +313,23 @@ def set_dependency(manifest_data: dict, pkg_name: str, spec_value: str, is_dev: 
         manifest_data[section] = deps
     deps[pkg_name] = spec_value
 
-## Removes `pkg_name` from `dependencies` and/or `devDependencies` in `manifest_data`.
-## @param manifest_data: Mutable parsed `kirana.json` dict.
-## @param pkg_name: Package name to remove.
-## @returns `true` if the package was found and removed.
+## Removes `pkg_name` from `dependencies` and/or `devDependencies` inside `manifest_data`.
+##
+## Checks both sections so a package is removed regardless of whether it was originally
+## added with `-D`. Rebuilds the modified section dict cleanly in place without touching
+## other manifest keys.
+## @param manifest_data: Mutable parsed `kirana.json` dictionary.
+## @param pkg_name: Package name key to remove.
+## @returns `true` if `pkg_name` existed in at least one dependency section; `false` otherwise.
+## @see set_dependency
+## @example Removing an existing vs. missing dependency
+## ```kirana
+## from manifest import remove_dependency
+##
+## data = {"dependencies": {"kiranavec": "^0.1.1"}, "devDependencies": {}}
+## remove_dependency(data, "kiranavec")  # true
+## remove_dependency(data, "missing")    # false
+## ```
 def remove_dependency(manifest_data: dict, pkg_name: str) -> bool:
     removed = false
     for sec in ["dependencies", "devDependencies"]:
