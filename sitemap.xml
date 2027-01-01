@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<url><loc>/kiranapkg/latest/</loc><priority>1.0</priority></url>
+<url><loc>/kiranapkg/latest/guides/ci-and-private-registries/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/guides/commands-reference/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/guides/getting-started/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/guides/scopes-and-lockfile/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/guides/sources-and-urls/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/archive/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/cli/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/commands/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/diag/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/installer/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/lockfile/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/main/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/manifest/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/paths/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/registry/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/semver/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/sources/</loc><priority>0.8</priority></url>
+<url><loc>/kiranapkg/latest/api/strutil/</loc><priority>0.8</priority></url>
+</urlset>
