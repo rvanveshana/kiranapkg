@@ -1,8 +1,11 @@
 # kirana: language=en
 ## kiranapkg.installer — Cached HTTPS Downloader, Verifier, Git/Path Installer & Global Store.
 ##
-## Implements the end-to-end package installation flow with SHA-256 verification, shared cache
-## reuse, pre-extraction safety inspection, valid-Kirana-package checks, and clear diagnostics.
+## Orchestrates end-to-end package installation across all five source kinds (`registry`,
+## `github`, `git`, `archive`, `path`) with shared SHA-256 download caching, `curl`
+## fallback, `SHA256SUMS.txt` and lockfile hash verification, pre-extraction Zip-Slip
+## checks, Kirana package validation, rollback-safe directory swaps, and global binary
+## installation under `<KPKG_HOME>/bin/`.
 
 from kirana.sys import platform
 from kirana.http import get as http_get, download_file
@@ -25,8 +28,21 @@ from strutil import is_pkg_char
 def _global_index_path() -> str:
     return path_join(global_dir(), "installed.json")
 
-## Loads the global installed package index (`<kpkg_home>/global/installed.json`).
-## @returns Dict mapping globally installed package names to metadata dicts.
+## Loads the global installed package index from `<kpkg_home>/global/installed.json`.
+##
+## Returns an empty dictionary if `installed.json` does not exist, cannot be parsed, or
+## does not decode to a JSON object. Each entry stores `name`, `version`, `kind`, `source`,
+## `resolved`, `sha256`, `path`, and `bin`.
+## @returns Dictionary mapping globally installed package names to metadata dicts.
+## @see save_global_index
+## @example Inspecting globally installed tools and SDKs
+## ```kirana
+## from installer import load_global_index
+##
+## idx = load_global_index()
+## if idx.contains("kiranalint"):
+##     print("kiranalint binary: " + str(idx["kiranalint"]["bin"]))
+## ```
 def load_global_index() -> dict:
     p = _global_index_path()
     if not is_file(p):
@@ -39,8 +55,24 @@ def load_global_index() -> dict:
         return {}
     return {}
 
-## Persists the global installed package index (`<kpkg_home>/global/installed.json`).
-## @param index_data: Dictionary of globally installed packages.
+## Persists the global installed package index to `<kpkg_home>/global/installed.json`.
+##
+## Ensures `<kpkg_home>/global/` exists and writes 2-space pretty JSON with a trailing
+## newline. Called automatically by `install_package()` on global installs and by
+## `cmd_remove()` on global removals.
+## @param index_data: Dictionary mapping package names to global metadata dicts.
+## @see load_global_index
+## @example Updating the global index after removing an entry
+## ```kirana
+## from installer import load_global_index, save_global_index
+##
+## idx = load_global_index()
+## fresh = {}
+## for item in idx.items():
+##     if str(item[0]) != "old-tool":
+##         fresh[str(item[0])] = item[1]
+## save_global_index(fresh)
+## ```
 def save_global_index(index_data: dict):
     ensure_dir(global_dir())
     write_text(_global_index_path(), format_json_pretty(index_data, 0) + "\n")
@@ -343,12 +375,74 @@ def _install_from_path(
         "path", "", scope, project_dir, is_dev, alias_forced, diag
     )
 
-## Installs a parsed package source into project or global scope with full validation.
-## @param spec: Parsed descriptor from `parse_source_spec()`.
-## @param catalog: Merged registry catalog from `load_catalog()`.
-## @param opts: Dict with `scope`, `project_dir`, `is_dev`, `offline`, `force`, `alias_forced`, `pinned_sha`.
-## @param diag: `DiagLog` instance for all INFO/WARN/ERROR diagnostics.
-## @returns Result dict with `ok` and installed package metadata.
+## Installs a parsed package descriptor into project or global scope with full verification.
+##
+## Dispatches by `spec["kind"]`:
+## - `"path"`: validates local folder (resolving relative to `project_dir` if needed) and copies it.
+## - `"git"`: performs a shallow `git clone --depth 1` (rejects under `--offline` with
+##   `E_OFFLINE_GIT`) and records `git rev-parse HEAD` as `sha256`.
+## - `"archive"`: downloads or reuses cached archive, verifies SHA-256 (`pinned_sha` if
+##   supplied, else warns `W_NO_CHECKSUM`), scans for Zip-Slip, extracts, and validates.
+## - `"github"` / `"registry"`: resolves release tag and asset via `resolve_github_release()`,
+##   verifies `pinned_sha` or upstream `SHA256SUMS.txt` (deleting corrupted files on
+##   `E_CHECKSUM`), extracts safely, validates package structure, and swaps into place.
+##
+## For `"global"` scope, installs under `<kpkg_home>/global/<name>/<version>/`, copies tool
+## executables into `<kpkg_home>/bin/` (with `chmod +x` on Unix and `W_NOT_IN_PATH` warning
+## if missing from `PATH`), and updates `<kpkg_home>/global/installed.json`.
+## @param spec: Parsed descriptor returned by `sources.parse_source_spec()`.
+## @param catalog: Merged registry catalog from `registry.load_catalog()`.
+## @param opts: Dict with `scope` (`"project"`, `"global"`, or `"auto"`), `project_dir`,
+##   `is_dev`, `offline`, `force`, `alias_forced`, and optional `pinned_sha`.
+## @param diag: `DiagLog` instance for all INFO, WARN, and ERROR diagnostics.
+## @returns Dict with `ok: true` and metadata (`name`, `version`, `kind`, `scope`, `source`,
+##   `resolved`, `asset`, `sha256`, `path`, `bin`), or `{ok: false}` on failure.
+## @see parse_source_spec
+## @see load_catalog
+## @example Installing a local path dependency into a project
+## ```kirana
+## from diag import DiagLog
+## from sources import parse_source_spec
+## from registry import official_catalog
+## from installer import install_package
+##
+## diag = DiagLog(true)
+## spec = parse_source_spec("path:../shared-lib")
+## res = install_package(spec, official_catalog(), {
+##     "scope": "project", "project_dir": "./my-app", "is_dev": false,
+##     "offline": true, "force": false, "alias_forced": false, "pinned_sha": ""
+## }, diag)
+## ```
+## @example Installing an official package with a lockfile SHA-256 pin
+## ```kirana
+## from diag import DiagLog
+## from sources import parse_source_spec
+## from registry import official_catalog
+## from installer import install_package
+##
+## diag = DiagLog(true)
+## spec = parse_source_spec("kiranavec@^0.1.0")
+## res = install_package(spec, official_catalog(), {
+##     "scope": "project", "project_dir": "./my-app", "is_dev": false,
+##     "offline": false, "force": false, "alias_forced": false,
+##     "pinned_sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+## }, diag)
+## ```
+## @example Unknown registry name triggers typo suggestion
+## ```kirana
+## from diag import DiagLog
+## from sources import parse_source_spec
+## from registry import official_catalog
+## from installer import install_package
+##
+## diag = DiagLog(true)
+## spec = parse_source_spec("kirnalint")
+## res = install_package(spec, official_catalog(), {
+##     "scope": "global", "project_dir": ".", "is_dev": false,
+##     "offline": true, "force": false, "alias_forced": false, "pinned_sha": ""
+## }, diag)
+## # res["ok"] == false; diag.items[0]["code"] == "E_UNKNOWN_PACKAGE"
+## ```
 def install_package(spec: dict, catalog: dict, opts: dict, diag) -> dict:
     kind = spec["kind"]
     scope = str(opts["scope"])

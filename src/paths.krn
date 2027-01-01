@@ -1,9 +1,10 @@
 # kirana: language=en
 ## kiranapkg.paths — Cross-Platform Storage Layout, Safe Directory Ops & PATH Helpers.
 ##
-## Manages the unified Kirana LocalData root (`%LOCALAPPDATA%\kirana` on Windows,
-## `~/.local/kirana` on Linux/macOS, or `$KPKG_HOME` when overridden) and project-local
-## `.kirana/deps` / `.kirana/dev_deps` trees.
+## Resolves the unified Kirana LocalData root (`%LOCALAPPDATA%\kirana` on Windows,
+## `$XDG_DATA_HOME/kirana` or `~/.local/kirana` on Linux/macOS, or `$KPKG_HOME` when set),
+## manages project-local `.kirana/deps` and `.kirana/dev_deps` directories, and provides
+## VM + Native AOT-safe recursive filesystem and subprocess helpers.
 
 from kirana.sys import platform
 from kirana.process import (
@@ -17,14 +18,50 @@ from kirana.files import (
 )
 from strutil import ends_with
 
-## Normalizes backslashes to forward slashes for clean cross-platform display and comparisons.
-## @param p: Input path string.
-## @returns Path with `/` separators.
+## Normalizes Windows backslashes (`\`) to forward slashes (`/`) for uniform comparisons.
+##
+## Does not resolve relative segments (`..`) or alter letter case. Useful when comparing
+## `PATH` entries or formatting cross-platform display strings.
+## @param p: Input filesystem path string.
+## @returns Copy of `p` with every `\` replaced by `/`.
+## @example Normalizing Windows and POSIX paths
+## ```kirana
+## from paths import normalize_slashes
+##
+## normalize_slashes("C:\\Users\\dev\\AppData\\Local\\kirana\\bin")
+## # "C:/Users/dev/AppData/Local/kirana/bin"
+## normalize_slashes("/home/dev/.local/kirana/bin")
+## # "/home/dev/.local/kirana/bin"
+## ```
 def normalize_slashes(p: str) -> str:
     return p.replace("\\", "/")
 
-## Returns the platform-appropriate Kirana LocalData root directory.
-## @returns Absolute path to the shared Kirana data root.
+## Returns the active Kirana LocalData root directory for caches, global packages, and bins.
+##
+## Resolution order:
+## 1. `KPKG_HOME` environment variable (if set and non-blank) — highest priority on all OSes.
+## 2. On Windows: `%LOCALAPPDATA%\kirana`, falling back to `%USERPROFILE%\AppData\Local\kirana`.
+## 3. On Linux/macOS: `$XDG_DATA_HOME/kirana`, falling back to `$HOME/.local/kirana`.
+## 4. Final fallback if no home variable is set: `<cwd>/.kirana_home`.
+## @returns Path string for the shared Kirana LocalData root.
+## @see cache_dir
+## @see global_dir
+## @see bin_dir
+## @example Inspecting the resolved kpkg data directory
+## ```kirana
+## from paths import kpkg_home, cache_dir, bin_dir
+##
+## root = kpkg_home()
+## print("home=" + root + " cache=" + cache_dir() + " bin=" + bin_dir())
+## ```
+## @example Isolating storage in CI or tests with KPKG_HOME
+## ```kirana
+## # In shell / GitHub Actions:
+## # KPKG_HOME=/tmp/kpkg-ci-home kpkg sync
+## from paths import kpkg_home
+##
+## home = kpkg_home()  # returns "/tmp/kpkg-ci-home"
+## ```
 def kpkg_home() -> str:
     override = env_get("KPKG_HOME")
     if override != none and str(override).strip() != "":
@@ -46,43 +83,124 @@ def kpkg_home() -> str:
         return path_join(path_join(str(home).strip(), ".local"), "kirana")
     return path_join(cwd(), ".kirana_home")
 
-## Returns the shared archive download cache directory (`<home>/cache`).
-## @returns Cache directory path.
+## Returns the shared archive download cache directory (`<kpkg_home>/cache`).
+##
+## Stores downloaded `.tar.gz`, `.tgz`, and `.zip` archives across all projects so repeated
+## installs and `--offline` syncs reuse verified artifacts without re-downloading.
+## @returns Path to the shared cache directory (may not yet exist on disk).
+## @see kpkg_home
+## @example Computing the cached archive directory
+## ```kirana
+## from paths import cache_dir, ensure_dir
+##
+## cdir = cache_dir()
+## ensure_dir(cdir)
+## ```
 def cache_dir() -> str:
     return path_join(kpkg_home(), "cache")
 
-## Returns the global installed packages directory (`<home>/global`).
-## @returns Global packages directory path.
+## Returns the global installed packages and SDKs directory (`<kpkg_home>/global`).
+##
+## Global packages are installed under `<global_dir>/<name>/<version>/`, and the index is
+## maintained at `<global_dir>/installed.json`.
+## @returns Path to the global packages root directory.
+## @see load_global_index
+## @example Locating a globally installed SDK directory
+## ```kirana
+## from kirana.files import path_join
+## from paths import global_dir
+##
+## sdk_root = path_join(global_dir(), "kirana-embedded")
+## ```
 def global_dir() -> str:
     return path_join(kpkg_home(), "global")
 
-## Returns the global executable bin directory (`<home>/bin`).
-## @returns Global bin directory path.
+## Returns the global executable directory (`<kpkg_home>/bin`) for CLI tools installed with `-g`.
+##
+## When installing global CLI tools such as `kiranalint`, `kiranadoc`, or `kiranareport`,
+## `kpkg` copies the executable here and warns with `W_NOT_IN_PATH` if this directory is
+## absent from the user's `PATH`.
+## @returns Path to the global `bin` directory.
+## @see is_dir_in_path
+## @example Checking whether global tools are runnable on PATH
+## ```kirana
+## from paths import bin_dir, is_dir_in_path
+##
+## if not is_dir_in_path(bin_dir()):
+##     print("Add to PATH: " + bin_dir())
+## ```
 def bin_dir() -> str:
     return path_join(kpkg_home(), "bin")
 
-## Returns the temporary staging directory used for atomic installs (`<home>/staging`).
-## @returns Staging directory path.
+## Returns the temporary staging directory (`<kpkg_home>/staging`) used during extraction.
+##
+## Archives and shallow Git clones are unpacked and validated inside `<staging_dir>` before
+## being swapped into their final destination, leaving project or global trees untouched if
+## validation fails.
+## @returns Path to the staging directory.
+## @see install_package
+## @example Building a staging path for a package extraction
+## ```kirana
+## from kirana.files import path_join
+## from paths import staging_dir
+##
+## stage = path_join(staging_dir(), "kiranavec_stage")
+## ```
 def staging_dir() -> str:
     return path_join(kpkg_home(), "staging")
 
-## Returns the project dependency directory (`.kirana/deps` or `.kirana/dev_deps`).
-## @param project_root: Root directory of the Kirana project.
-## @param is_dev: When `true`, returns `.kirana/dev_deps`; otherwise `.kirana/deps`.
-## @returns Target dependency directory path.
+## Returns the project-local dependency directory (`.kirana/deps` or `.kirana/dev_deps`).
+##
+## Matches the default `paths.deps` and `paths.devDeps` directories generated by `kpkg init`
+## and searched by the KiranaLang module loader.
+## @param project_root: Root directory of the target Kirana project.
+## @param is_dev: When `true`, returns `<project_root>/.kirana/dev_deps`; otherwise
+##   `<project_root>/.kirana/deps` (default `false`).
+## @returns Path to the runtime or development dependencies directory.
+## @example Resolving runtime vs. dev dependency directories
+## ```kirana
+## from paths import project_deps_dir
+##
+## rt = project_deps_dir("/work/my-app", false)  # "/work/my-app/.kirana/deps"
+## dv = project_deps_dir("/work/my-app", true)   # "/work/my-app/.kirana/dev_deps"
+## ```
 def project_deps_dir(project_root: str, is_dev: bool = false) -> str:
     sub = "dev_deps" if is_dev else "deps"
     return path_join(path_join(project_root, ".kirana"), sub)
 
-## Returns the platform executable suffix (`".exe"` on Windows, `""` elsewhere).
-## @returns Executable filename extension.
+## Returns the host platform executable filename suffix (`".exe"` on Windows, `""` elsewhere).
+##
+## Used when locating tool binaries inside extracted archives and when naming executables
+## copied into `<kpkg_home>/bin/`.
+## @returns `".exe"` on Windows; `""` on Linux and macOS.
+## @example Building a cross-platform tool filename
+## ```kirana
+## from paths import exe_ext
+##
+## tool_file = "kiranalint" + exe_ext()  # "kiranalint.exe" on Windows, "kiranalint" on Unix
+## ```
 def exe_ext() -> str:
     if platform() == "windows":
         return ".exe"
     return ""
 
 ## Recursively creates directory `path` and any missing parent directories.
-## @param path: Target directory path.
+##
+## Safe to call when `path` already exists or is `""` (both are no-ops).
+## @param path: Target directory path to create.
+## @example Creating nested project dependency directories
+## ```kirana
+## from paths import ensure_dir, project_deps_dir
+##
+## ensure_dir(project_deps_dir("./demo-app", false))
+## ```
+## @example Idempotent call on an existing directory
+## ```kirana
+## from paths import ensure_dir
+##
+## ensure_dir("./demo-app")
+## ensure_dir("./demo-app")  # no-op if already present
+## ```
 def ensure_dir(path: str):
     if path == "" or is_dir(path):
         return none
@@ -93,7 +211,18 @@ def ensure_dir(path: str):
         mkdir(path)
 
 ## Recursively deletes a file or directory tree if it exists.
-## @param path: File or directory path to remove.
+##
+## Safely returns `none` without raising an error when `path` does not exist. For
+## directories, removes all nested files and subdirectories before calling `rmdir()`.
+## @param path: File or directory path to delete.
+## @warning Deletes files permanently without moving them to the OS trash/recycle bin.
+## @example Cleaning up a staging directory or cached archive
+## ```kirana
+## from paths import remove_tree
+##
+## remove_tree("./_test_tmp/staging")
+## remove_tree("./_test_tmp/nonexistent")  # safe no-op
+## ```
 def remove_tree(path: str):
     if not exists(path):
         return none
@@ -107,9 +236,20 @@ def remove_tree(path: str):
         rmdir(path)
 
 ## Recursively copies a directory tree from `src` to `dst`, skipping `.git` metadata.
-## @param src: Source directory path.
-## @param dst: Destination directory path.
-## @returns Total number of files copied.
+##
+## Creates `dst` and any missing subdirectories automatically. Skipping `.git` prevents
+## shallow clones or local path dependencies from bloating `.kirana/deps/` with Git
+## object databases and avoids read-only `.git` packfile removal issues on Windows.
+## @param src: Existing source directory path.
+## @param dst: Destination directory path (created if absent).
+## @returns Total number of regular files copied.
+## @example Copying a validated package into project dependencies
+## ```kirana
+## from paths import copy_tree
+##
+## count = copy_tree("./_stage/my-lib", "./my-app/.kirana/deps/my-lib")
+## print("Copied " + str(count) + " file(s)")
+## ```
 def copy_tree(src: str, dst: str) -> int:
     ensure_dir(dst)
     copied = 0
@@ -126,10 +266,31 @@ def copy_tree(src: str, dst: str) -> int:
             copied = copied + 1
     return copied
 
-## Executes an external OS command with a timeout (VM + Native AOT safe).
-## @param cmd_args: Command and arguments list (e.g., `["tar", "-tf", "pkg.tar.gz"]`).
-## @param timeout_ms: Maximum execution time in milliseconds.
-## @returns Result dictionary with `ok`, `exit_code`, `stdout`, and `stderr`.
+## Executes an external OS command with a bounded timeout and captures `stdout`/`stderr`.
+##
+## Uses the low-level `kirana.process` handle API (`start`, `close_stdin`, `read_available`,
+## `kill`, `join`) so behavior is identical across the bytecode VM and Native AOT binaries.
+## Closes stdin immediately so tools like `git` never hang waiting for interactive prompts.
+## If the process exceeds `timeout_ms`, kills and joins it and returns `ok: false` with a
+## timeout message in `stderr`.
+## @param cmd_args: Command executable followed by arguments (e.g., `["git", "--version"]`).
+## @param timeout_ms: Maximum wall-clock duration in milliseconds before killing the process.
+## @returns Dict with `ok` (`exit_code == 0`), `exit_code`, `stdout`, and `stderr`.
+## @example Checking an installed CLI tool version
+## ```kirana
+## from paths import run_os_cmd
+##
+## res = run_os_cmd(["git", "--version"], 5000)
+## if res["ok"]:
+##     print(res["stdout"].strip())
+## ```
+## @example Handling missing executables or timeouts cleanly
+## ```kirana
+## from paths import run_os_cmd
+##
+## res = run_os_cmd(["nonexistent-tool-xyz", "--version"], 2000)
+## # res["ok"] == false, res["exit_code"] == -1, res["stderr"] contains OS error
+## ```
 def run_os_cmd(cmd_args: list, timeout_ms: int) -> dict:
     argv_local = []
     idx = 0
@@ -191,9 +352,20 @@ def run_os_cmd(cmd_args: list, timeout_ms: int) -> dict:
         "stderr": "".join(err_chunks)
     }
 
-## Checks whether `target_dir` appears in the current process's `PATH` environment variable.
-## @param target_dir: Directory path to check (e.g., `bin_dir()`).
-## @returns `true` if `target_dir` is already on `PATH`.
+## Checks whether `target_dir` is present in the current process's `PATH` environment variable.
+##
+## Reads `PATH` (falling back to `Path` on Windows), splits on `;` (Windows) or `:` (Unix),
+## normalizes slashes, strips trailing slashes, and compares case-insensitively.
+## @param target_dir: Directory path to search for (typically `bin_dir()`).
+## @returns `true` if `target_dir` matches any entry on `PATH`; `false` otherwise.
+## @see bin_dir
+## @example Checking whether kpkg's global bin directory is configured on PATH
+## ```kirana
+## from paths import bin_dir, is_dir_in_path
+##
+## if not is_dir_in_path(bin_dir()):
+##     print("Global tools require adding " + bin_dir() + " to PATH")
+## ```
 def is_dir_in_path(target_dir: str) -> bool:
     raw = env_get("PATH")
     if raw is none:

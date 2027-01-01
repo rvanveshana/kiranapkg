@@ -1,31 +1,75 @@
 # kirana: language=en
 ## kiranapkg.lockfile — Deterministic `kirana.lock` Integrity Store & Drift Detection.
 ##
-## Tracks exact resolved versions, source URLs, SHA-256 digests, and scopes in `kirana.lock`
-## (schema version 1) so teammates and CI reproduce identical dependency trees.
+## Reads, writes, and validates schema-version-1 `kirana.lock` files recording exact
+## resolved versions, download URLs, asset names, scopes, and SHA-256 digests so teammates
+## and CI reproduce identical dependency trees.
 
 from kirana.files import exists, read_text, write_text, path_join
 from kirana.json import decode as json_decode
 from manifest import format_json_pretty
 
 ## Returns the path to `kirana.lock` inside `project_dir`.
-## @param project_dir: Project root directory.
-## @returns Full path to `kirana.lock`.
+##
+## Joins `project_dir` and `"kirana.lock"` using platform-appropriate separators.
+## @param project_dir: Project root directory path.
+## @returns Full path string to `<project_dir>/kirana.lock`.
+## @example Computing the lockfile path
+## ```kirana
+## from lockfile import lockfile_path
+##
+## p = lockfile_path("./my-app")  # "./my-app/kirana.lock"
+## ```
 def lockfile_path(project_dir: str) -> str:
     return path_join(project_dir, "kirana.lock")
 
-## Returns an empty v1 lockfile structure.
-## @returns Dictionary with `schema_version` (`1`) and empty `packages` map.
+## Returns a fresh empty schema-v1 lockfile dictionary.
+##
+## Contains `"schema_version": 1` and an empty `"packages"` map.
+## @returns New lockfile dictionary `{schema_version: 1, packages: {}}`.
+## @example Initializing an in-memory lockfile
+## ```kirana
+## from lockfile import empty_lockfile
+##
+## lck = empty_lockfile()
+## # lck["schema_version"] == 1, lck["packages"] == {}
+## ```
 def empty_lockfile() -> dict:
     return {
         "schema_version": 1,
         "packages": {}
     }
 
-## Loads `kirana.lock` from `project_dir` (returns an empty lockfile if absent).
-## @param project_dir: Project root directory.
-## @param diag: `DiagLog` instance for parse warnings/errors.
+## Loads `kirana.lock` from `project_dir`, returning an empty v1 structure if absent.
+##
+## Handles three non-happy paths cleanly:
+## - Missing `kirana.lock`: returns `{ok: true, exists: false, data: empty_lockfile()}`.
+## - Valid JSON missing a `"packages"` dict: emits `W_LOCKFILE_CORRUPT` and returns an
+##   empty lockfile (`ok: true`) so `kpkg sync` can regenerate it.
+## - Syntax-corrupted JSON: emits `E_LOCKFILE_PARSE` and returns `ok: false`.
+## @param project_dir: Project root directory path.
+## @param diag: `DiagLog` instance for warning and error reporting.
 ## @returns Dict with `ok`, `exists`, `path`, and `data`.
+## @see save_lockfile
+## @example Loading a lockfile on a clean checkout
+## ```kirana
+## from diag import DiagLog
+## from lockfile import load_lockfile
+##
+## diag = DiagLog(true)
+## res = load_lockfile("./my-app", diag)
+## if res["ok"]:
+##     pkgs = res["data"]["packages"]
+## ```
+## @example Handling a syntax-corrupted lockfile
+## ```kirana
+## from diag import DiagLog
+## from lockfile import load_lockfile
+##
+## diag = DiagLog(true)
+## res = load_lockfile("./broken-app", diag)
+## # If JSON is malformed: res["ok"] == false, diag.items[0]["code"] == "E_LOCKFILE_PARSE"
+## ```
 def load_lockfile(project_dir: str, diag) -> dict:
     p = lockfile_path(project_dir)
     if not exists(p):
@@ -49,11 +93,24 @@ def load_lockfile(project_dir: str, diag) -> dict:
         )
         return {"ok": false, "exists": true, "path": p, "data": empty_lockfile()}
 
-## Persists `lock_data` to `kirana.lock` in `project_dir`.
-## @param project_dir: Project root directory.
-## @param lock_data: Lockfile dictionary.
-## @param diag: `DiagLog` instance.
-## @returns `true` on success.
+## Persists `lock_data` to `kirana.lock` in `project_dir` with 2-space pretty JSON.
+##
+## Emits `E_LOCKFILE_WRITE` on `diag` and returns `false` if the file cannot be written.
+## @param project_dir: Project root directory path.
+## @param lock_data: Lockfile dictionary containing `schema_version` and `packages`.
+## @param diag: `DiagLog` instance for write errors.
+## @returns `true` on success; `false` otherwise.
+## @see load_lockfile
+## @example Recording a resolved package and saving `kirana.lock`
+## ```kirana
+## from diag import DiagLog
+## from lockfile import empty_lockfile, set_lock_entry, save_lockfile
+##
+## diag = DiagLog(true)
+## lck = empty_lockfile()
+## set_lock_entry(lck, "kiranavec", {"version": "v0.1.1", "sha256": "abc..."})
+## save_lockfile("./my-app", lck, diag)
+## ```
 def save_lockfile(project_dir: str, lock_data: dict, diag) -> bool:
     p = lockfile_path(project_dir)
     try:
@@ -68,10 +125,29 @@ def save_lockfile(project_dir: str, lock_data: dict, diag) -> bool:
         )
         return false
 
-## Upserts a locked package record in `lock_data`.
+## Inserts or replaces a locked package entry in `lock_data["packages"]` in place.
+##
+## Initializes `lock_data["packages"]` to `{}` if missing or malformed. Standard entries
+## include `version`, `kind`, `scope`, `source`, `resolved`, `asset`, and `sha256`.
 ## @param lock_data: Mutable lockfile dictionary.
-## @param name: Package name.
-## @param entry: Resolved metadata dict (`version`, `source`, `resolved`, `sha256`, `scope`, `asset`, `kind`).
+## @param name: Package name key.
+## @param entry: Resolved package metadata dictionary.
+## @see remove_lock_entry
+## @example Recording a locked dependency entry
+## ```kirana
+## from lockfile import empty_lockfile, set_lock_entry
+##
+## lck = empty_lockfile()
+## set_lock_entry(lck, "kiranavec", {
+##     "version": "v0.1.1",
+##     "kind": "library",
+##     "scope": "project",
+##     "source": "kiranavec",
+##     "resolved": "https://github.com/rvanveshana/kiranavec/releases/download/v0.1.1/kiranavec.tar.gz",
+##     "asset": "kiranavec.tar.gz",
+##     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+## })
+## ```
 def set_lock_entry(lock_data: dict, name: str, entry: dict):
     pkgs = lock_data.get("packages")
     if type(pkgs) != "dict":
@@ -79,10 +155,23 @@ def set_lock_entry(lock_data: dict, name: str, entry: dict):
         lock_data["packages"] = pkgs
     pkgs[name] = entry
 
-## Removes a package entry from `lock_data`.
+## Removes a package entry by `name` from `lock_data["packages"]` in place.
+##
+## Returns `false` without mutating `lock_data` when `"packages"` is missing or does not
+## contain `name`.
 ## @param lock_data: Mutable lockfile dictionary.
-## @param name: Package name to remove.
-## @returns `true` if removed.
+## @param name: Package name key to delete.
+## @returns `true` if the package entry was found and removed; `false` otherwise.
+## @see set_lock_entry
+## @example Removing an entry after uninstalling a dependency
+## ```kirana
+## from lockfile import empty_lockfile, set_lock_entry, remove_lock_entry
+##
+## lck = empty_lockfile()
+## set_lock_entry(lck, "kiranavec", {"version": "v0.1.1"})
+## remove_lock_entry(lck, "kiranavec")  # true
+## remove_lock_entry(lck, "kiranavec")  # false
+## ```
 def remove_lock_entry(lock_data: dict, name: str) -> bool:
     pkgs = lock_data.get("packages")
     if type(pkgs) != "dict" or not pkgs.contains(name):
@@ -94,10 +183,33 @@ def remove_lock_entry(lock_data: dict, name: str) -> bool:
     lock_data["packages"] = fresh
     return true
 
-## Checks for drift between `kirana.json` dependencies and `kirana.lock` entries.
+## Compares `kirana.json` dependencies against `kirana.lock` and reports any drift.
+##
+## Checks both directions across `"dependencies"` and `"devDependencies"`:
+## - Packages declared in `kirana.json` that are absent from `kirana.lock`.
+## - Stale packages present in `kirana.lock` that were removed from `kirana.json`.
+## Used by `kpkg doctor` to emit `W_LOCK_DRIFT` warnings.
 ## @param manifest_data: Parsed `kirana.json` dictionary.
 ## @param lock_data: Parsed `kirana.lock` dictionary.
-## @returns List of human-readable drift descriptions (empty if aligned).
+## @returns List of human-readable drift descriptions (empty list when aligned).
+## @see cmd_doctor
+## @example Detecting unlocked or orphaned packages
+## ```kirana
+## from lockfile import detect_lock_drift
+##
+## manifest = {"dependencies": {"kiranavec": "^0.1.1"}, "devDependencies": {}}
+## lock = {"schema_version": 1, "packages": {"old-pkg": {"version": "v0.1.0"}}}
+## drift = detect_lock_drift(manifest, lock)
+## # drift.length() == 2 (one missing from lock, one stale in lock)
+## ```
+## @example Clean check when manifest and lockfile match
+## ```kirana
+## from lockfile import detect_lock_drift
+##
+## manifest = {"dependencies": {"kiranavec": "^0.1.1"}, "devDependencies": {}}
+## lock = {"schema_version": 1, "packages": {"kiranavec": {"version": "v0.1.1"}}}
+## detect_lock_drift(manifest, lock)  # []
+## ```
 def detect_lock_drift(manifest_data: dict, lock_data: dict) -> list:
     issues = []
     locked = lock_data.get("packages")

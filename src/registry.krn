@@ -1,9 +1,10 @@
 # kirana: language=en
 ## kiranapkg.registry — Official Ecosystem Catalog, Custom Registries & Release Asset Resolution.
 ##
-## Resolves official KiranaLang packages (`kiranaui`, `kiranadb`, `kiranalint`, `kirana-embedded`,
-## etc.), optional private registries (`kirana.json` `"registries"` or `KPKG_REGISTRY_URL`),
-## and GitHub Release downloads with OS/architecture asset selection and `SHA256SUMS.txt` lookup.
+## Ships the built-in catalog of official RV Anveshana KiranaLang packages, merges optional
+## HTTPS custom registries from `kirana.json` `"registries"` and `KPKG_REGISTRY_URL`, and
+## queries the GitHub Releases API to select compatible version tags, OS/architecture assets,
+## and `SHA256SUMS.txt` URLs.
 
 from kirana.http import get as http_get
 from kirana.sys import platform, arch
@@ -12,7 +13,30 @@ from semver import pick_best_version
 from strutil import starts_with, ends_with
 
 ## Returns the built-in curated catalog of official KiranaLang ecosystem packages.
-## @returns Dictionary mapping package name to metadata (`repo`, `kind`, `scope`, `asset_kind`, `bin`, `desc`, `docs`).
+##
+## Includes core runtimes and CLI tools (`kiranalang`, `kiranapkg`, `kiranalint`,
+## `kiranadoc`, `kiranareport`), the bare-metal SDK (`kirana-embedded`), native libraries
+## (`kiranaui`, `kiranadb`, `kiranaimg`, `kiranaonnx`), and pure-Kirana libraries
+## (`kiranavec`). Each entry maps package name to `{name, repo, kind, default_scope,
+## asset_kind, bin, desc, docs}`.
+## @returns Dictionary keyed by package name containing official metadata dicts.
+## @see load_catalog
+## @example Inspecting built-in official packages
+## ```kirana
+## from registry import official_catalog
+##
+## cat = official_catalog()
+## lint = cat["kiranalint"]
+## # lint["repo"] == "rvanveshana/kiranalint", lint["default_scope"] == "global"
+## ```
+## @example Listing all package kinds in the official catalog
+## ```kirana
+## from registry import official_catalog
+##
+## cat = official_catalog()
+## for item in cat.items():
+##     print(str(item[0]) + " (" + str(item[1]["kind"]) + ")")
+## ```
 def official_catalog() -> dict:
     return {
         "kiranalang": {
@@ -95,11 +119,37 @@ def _build_github_headers() -> dict:
         hdrs["Authorization"] = "Bearer " + str(tok).strip()
     return hdrs
 
-## Loads the merged package catalog from the official registry plus any custom registry URLs.
-## @param extra_urls: List of custom registry JSON URLs from `kirana.json`.
-## @param diag: `DiagLog` instance for reporting unreachable custom registries.
-## @param offline: When `true`, skips remote custom registry fetches.
+## Loads the merged catalog from `official_catalog()` plus any custom HTTPS registries.
+##
+## Appends `KPKG_REGISTRY_URL` (when set in the environment) after `extra_urls`. Later
+## registries override earlier entries with the same package name. Non-HTTPS URLs are
+## skipped with `W_INSECURE_REGISTRY`, HTTP errors emit `W_REGISTRY_HTTP`, and network
+## failures emit `W_REGISTRY_UNREACHABLE` without aborting the command. When `offline` is
+## `true`, no remote requests are made and the built-in catalog is returned immediately.
+## @param extra_urls: List of custom registry JSON URLs from `kirana.json` `"registries"`.
+## @param diag: `DiagLog` instance for reporting custom registry warnings.
+## @param offline: When `true`, skips all remote custom registry fetches (default `false`).
 ## @returns Merged catalog dictionary keyed by package name.
+## @see official_catalog
+## @see search_catalog
+## @example Loading the official catalog offline
+## ```kirana
+## from diag import DiagLog
+## from registry import load_catalog
+##
+## diag = DiagLog(true)
+## cat = load_catalog([], diag, true)
+## # Contains all 11 official packages with zero network traffic
+## ```
+## @example Merging a project's private HTTPS registry
+## ```kirana
+## from diag import DiagLog
+## from registry import load_catalog
+##
+## diag = DiagLog(true)
+## cat = load_catalog(["https://packages.acme.com/kirana/registry.json"], diag, false)
+## # If unreachable, emits W_REGISTRY_UNREACHABLE and still returns official packages
+## ```
 def load_catalog(extra_urls: list, diag, offline: bool = false) -> dict:
     cat = official_catalog()
     urls = []
@@ -143,10 +193,26 @@ def load_catalog(extra_urls: list, diag, offline: bool = false) -> dict:
             )
     return cat
 
-## Filters the package catalog by substring query against name, kind, and description.
-## @param catalog: Catalog dictionary from `load_catalog()`.
-## @param query: Search keyword (empty string returns all packages).
-## @returns List of matching package entry dicts.
+## Filters `catalog` by case-insensitive substring match against name, kind, and description.
+##
+## Passing an empty or whitespace-only `query` returns every package entry in `catalog`.
+## @param catalog: Merged catalog dictionary from `load_catalog()` or `official_catalog()`.
+## @param query: Case-insensitive search keyword (or `""` to return all packages).
+## @returns List of matching package metadata dictionaries.
+## @example Searching by keyword or kind
+## ```kirana
+## from registry import official_catalog, search_catalog
+##
+## cat = official_catalog()
+## embedded = search_catalog(cat, "embedded")
+## tools = search_catalog(cat, "tool")
+## ```
+## @example Returning the full catalog with an empty query
+## ```kirana
+## from registry import official_catalog, search_catalog
+##
+## all_pkgs = search_catalog(official_catalog(), "")
+## ```
 def search_catalog(catalog: dict, query: str) -> list:
     q = query.strip().lower()
     out = []
@@ -217,12 +283,45 @@ def _pick_release_asset(release: dict, asset_kind: str) -> dict:
         return {"name": "source-" + tag + ".tar.gz", "url": str(tarball), "sha_url": sha_url}
     return {"name": "", "url": "", "sha_url": sha_url}
 
-## Queries GitHub Releases for `repo` (`owner/name`) and resolves the best tag and asset for `ver_range`.
-## @param repo: GitHub repository slug (`"owner/repo"`).
+## Queries GitHub Releases for `repo` and resolves the best tag, asset URL, and checksum URL.
+##
+## Fetches up to 30 recent non-draft releases from
+## `https://api.github.com/repos/<repo>/releases?per_page=30`, automatically attaching a
+## `Bearer` token from `GITHUB_TOKEN` (or `GH_TOKEN`) when set. Picks the highest tag
+## matching `ver_range` via `semver.pick_best_version()`, then selects the best archive
+## asset for `asset_kind` and the current `platform()`/`arch()`, falling back to the
+## release's `tarball_url` if no uploaded archive asset matches.
+##
+## Emits structured diagnostics on failure: `E_NETWORK`, `E_REPO_NOT_FOUND` (HTTP 404),
+## `E_RATE_LIMIT` (HTTP 403/429), `E_HTTP_STATUS`, `E_NO_RELEASES`, `E_VERSION_NOT_FOUND`,
+## or `E_NO_ASSET`.
+## @param repo: GitHub repository slug in `"owner/repo"` format.
 ## @param ver_range: Version constraint (`"latest"`, `"^0.6.1"`, `"v0.7.0"`, etc.).
-## @param asset_kind: Expected release layout (`"platform"`, `"pkg"`, `"sdk"`, `"toolchain"`).
-## @param diag: `DiagLog` instance for detailed network/rate-limit diagnostics.
-## @returns Dict with `ok`, `tag`, `asset_name`, `download_url`, `sha_url`, and `available_tags`.
+## @param asset_kind: Release layout hint (`"platform"`, `"pkg"`, `"sdk"`, or `"toolchain"`).
+## @param diag: `DiagLog` instance for network, HTTP, and version resolution errors.
+## @returns Dict with `ok`, and on success `tag`, `asset_name`, `download_url`, `sha_url`,
+##   and `available_tags`.
+## @note Draft releases are skipped; pre-releases are considered only when matched by
+##   `ver_range` or when no stable releases exist for `"latest"`.
+## @see pick_best_version
+## @example Resolving a platform tool binary release
+## ```kirana
+## from diag import DiagLog
+## from registry import resolve_github_release
+##
+## diag = DiagLog(true)
+## rel = resolve_github_release("rvanveshana/kiranalint", "^0.6.0", "platform", diag)
+## if rel["ok"]:
+##     print(rel["tag"] + " -> " + rel["download_url"])
+## ```
+## @example Resolving a pure-Kirana package or SDK release
+## ```kirana
+## from diag import DiagLog
+## from registry import resolve_github_release
+##
+## diag = DiagLog(true)
+## sdk = resolve_github_release("rvanveshana/kirana-embedded", "latest", "sdk", diag)
+## ```
 def resolve_github_release(repo: str, ver_range: str, asset_kind: str, diag) -> dict:
     api_url = "https://api.github.com/repos/" + repo + "/releases?per_page=30"
     hdrs = _build_github_headers()

@@ -1,18 +1,42 @@
 # kirana: language=en
 ## kiranapkg.strutil — Portable String Prefix, Suffix, Character & Lexicographical Helpers.
 ##
-## Uses only core KiranaLang string primitives (`length`, `find`, slicing) so behavior is
-## 100% identical across the VM and Native AOT compilers.
+## Provides deterministic string predicates, ASCII ordering, and sorting built strictly on
+## core KiranaLang primitives (`length`, `find`, and slicing) so behavior is identical
+## across the bytecode VM and Native AOT builds without depending on host locale settings.
 
 _ASCII = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
 _DIGITS = "0123456789"
 _HEX_LOWER = "0123456789abcdef"
 _PKG_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
 
-## Returns `true` if `text` starts with `prefix`.
-## @param text: Input string.
-## @param prefix: Expected leading substring.
-## @returns `true` if `text` begins with `prefix`.
+## Checks whether `text` begins with the exact substring `prefix`.
+##
+## Performs a case-sensitive byte-for-byte comparison against the leading slice of `text`.
+## An empty `prefix` (`""`) always returns `true`, including when `text` is also empty.
+## @param text: Input string to inspect.
+## @param prefix: Leading substring to match.
+## @returns `true` if `text` starts with `prefix`; `false` otherwise.
+## @example Matching URL schemes
+## ```kirana
+## from strutil import starts_with
+##
+## starts_with("https://example.com/pkg.tar.gz", "https://")  # true
+## starts_with("github:rvanveshana/kiranavec", "github:")     # true
+## ```
+## @example Empty prefix and length boundaries
+## ```kirana
+## from strutil import starts_with
+##
+## starts_with("kpkg", "")       # true (empty prefix matches any string)
+## starts_with("hi", "hello")    # false (text shorter than prefix)
+## ```
+## @example Case sensitivity
+## ```kirana
+## from strutil import starts_with
+##
+## starts_with("HTTPS://example.com", "https://")  # false
+## ```
 def starts_with(text: str, prefix: str) -> bool:
     plen = prefix.length()
     if plen == 0:
@@ -21,10 +45,35 @@ def starts_with(text: str, prefix: str) -> bool:
         return false
     return text[0:plen] == prefix
 
-## Returns `true` if `text` ends with `suffix`.
-## @param text: Input string.
-## @param suffix: Expected trailing substring.
-## @returns `true` if `text` ends with `suffix`.
+## Checks whether `text` ends with the exact substring `suffix`.
+##
+## Performs a case-sensitive comparison against the trailing slice of `text`. An empty
+## `suffix` (`""`) always matches. Lowercase both inputs beforehand when matching
+## case-insensitive file extensions such as `.ZIP` or `.TAR.GZ`.
+## @param text: Input string to inspect.
+## @param suffix: Trailing substring to match.
+## @returns `true` if `text` ends with `suffix`; `false` otherwise.
+## @example Detecting archive extensions
+## ```kirana
+## from strutil import ends_with
+##
+## ends_with("kiranalint-linux-x86_64.tar.gz", ".tar.gz")  # true
+## ends_with("kiranalint-windows-x86_64.zip", ".zip")      # true
+## ```
+## @example Empty suffix and short strings
+## ```kirana
+## from strutil import ends_with
+##
+## ends_with("pkg", "")        # true
+## ends_with(".gz", ".tar.gz") # false (text shorter than suffix)
+## ```
+## @example Case-insensitive extension check
+## ```kirana
+## from strutil import ends_with
+##
+## filename = "ARCHIVE.ZIP"
+## ends_with(filename.lower(), ".zip")  # true
+## ```
 def ends_with(text: str, suffix: str) -> bool:
     slen = suffix.length()
     if slen == 0:
@@ -34,9 +83,29 @@ def ends_with(text: str, suffix: str) -> bool:
         return false
     return text[tlen - slen : tlen] == suffix
 
-## Returns `true` if `text` consists solely of one or more ASCII decimal digits (`0`–`9`).
-## @param text: Candidate digit string.
-## @returns `true` if all characters are ASCII digits.
+## Checks whether `text` contains only one or more ASCII decimal digits (`0` through `9`).
+##
+## Rejects empty strings, leading or trailing whitespace, signs (`+`/`-`), decimal points,
+## and non-ASCII numeral characters. Used by `semver.parse_semver()` before calling `int()`.
+## @param text: Candidate digit string to validate.
+## @returns `true` if `text` is non-empty and every character is in `[0-9]`.
+## @see parse_semver
+## @example Validating semantic version numeric components
+## ```kirana
+## from strutil import is_digits
+##
+## is_digits("0")     # true
+## is_digits("2026")  # true
+## ```
+## @example Rejecting empty strings, signs, and whitespace
+## ```kirana
+## from strutil import is_digits
+##
+## is_digits("")      # false
+## is_digits("-1")    # false
+## is_digits(" 42 ")  # false
+## is_digits("1.0")   # false
+## ```
 def is_digits(text: str) -> bool:
     if text.length() == 0:
         return false
@@ -47,9 +116,29 @@ def is_digits(text: str) -> bool:
         i = i + 1
     return true
 
-## Returns `true` if `text` is a valid 64-character lowercase hexadecimal SHA-256 digest.
-## @param text: Candidate hex digest string.
-## @returns `true` if `text` has length 64 and only `[0-9a-f]`.
+## Checks whether `text` is a valid 64-character lowercase hexadecimal SHA-256 digest.
+##
+## Strictly requires exact length 64 and characters in `[0-9a-f]`. Uppercase hex strings
+## such as those emitted by PowerShell `Get-FileHash` must be lowercased first.
+## @param text: Candidate SHA-256 digest string.
+## @returns `true` if `text` is 64 lowercase hex characters; `false` otherwise.
+## @see compute_sha256
+## @example Validating a normalized SHA-256 digest
+## ```kirana
+## from strutil import is_hex64
+##
+## digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+## is_hex64(digest)  # true
+## ```
+## @example Handling uppercase output or truncated hashes
+## ```kirana
+## from strutil import is_hex64
+##
+## upper = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+## is_hex64(upper)          # false
+## is_hex64(upper.lower())  # true
+## is_hex64("abcdef1234")   # false (length != 64)
+## ```
 def is_hex64(text: str) -> bool:
     if text.length() != 64:
         return false
@@ -60,16 +149,59 @@ def is_hex64(text: str) -> bool:
         i = i + 1
     return true
 
-## Returns `true` if single character `ch` is allowed in Kirana package names or cache keys.
-## @param ch: Single-character string.
-## @returns `true` if `ch` is in `[A-Za-z0-9._-]`.
+## Checks whether `ch` is a single character permitted in Kirana package names and cache keys.
+##
+## Allowed characters are ASCII letters (`A-Z`, `a-z`), digits (`0-9`), hyphen (`-`),
+## underscore (`_`), and dot (`.`). Multi-character strings and empty strings return `false`.
+## @param ch: Single-character string to test.
+## @returns `true` if `ch` has length 1 and belongs to `[A-Za-z0-9._-]`.
+## @see is_valid_pkg_name
+## @example Validating package identifier characters
+## ```kirana
+## from strutil import is_pkg_char
+##
+## is_pkg_char("k")  # true
+## is_pkg_char("-")  # true
+## is_pkg_char(".")  # true
+## ```
+## @example Rejecting separators and multi-character inputs
+## ```kirana
+## from strutil import is_pkg_char
+##
+## is_pkg_char("/")   # false
+## is_pkg_char(" ")   # false
+## is_pkg_char("ab")  # false (length != 1)
+## is_pkg_char("")    # false
+## ```
 def is_pkg_char(ch: str) -> bool:
     return ch.length() == 1 and _PKG_CHARS.find(ch) >= 0
 
-## Compares two ASCII strings lexicographically (`-1` if `a < b`, `0` if equal, `1` if `a > b`).
-## @param a: First string.
-## @param b: Second string.
-## @returns Comparison integer `-1`, `0`, or `1`.
+## Compares two strings lexicographically using printable ASCII code-point order.
+##
+## Iterates character by character up to the shorter length and compares positions in the
+## printable ASCII table (`0x20`–`0x7E`). If one string is a prefix of the other, the
+## shorter string sorts first. Characters outside printable ASCII are treated as equal at
+## index `-1` and fall through to subsequent characters or length comparison.
+## @param a: First string to compare.
+## @param b: Second string to compare.
+## @returns `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+## @note Printable ASCII order places digits (`0-9`) before uppercase (`A-Z`) and uppercase
+##   before lowercase (`a-z`).
+## @example Comparing package names and pre-release labels
+## ```kirana
+## from strutil import cmp_str
+##
+## cmp_str("alpha.1", "beta.1")   # -1
+## cmp_str("kiranadb", "kiranadb") # 0
+## cmp_str("rc.2", "rc.1")        # 1
+## ```
+## @example Prefix length tie-breaking and case ordering
+## ```kirana
+## from strutil import cmp_str
+##
+## cmp_str("kirana", "kiranavec")  # -1 (shorter prefix comes first)
+## cmp_str("Alpha", "alpha")       # -1 (uppercase precedes lowercase in ASCII)
+## ```
 def cmp_str(a: str, b: str) -> int:
     if a == b:
         return 0
@@ -88,9 +220,33 @@ def cmp_str(a: str, b: str) -> int:
         i = i + 1
     return -1 if la < lb else 1
 
-## Returns a new list containing `items` converted to strings and sorted lexicographically.
-## @param items: Input list of strings.
-## @returns Sorted list of strings.
+## Returns a new list containing `items` coerced to strings and sorted in ASCII order.
+##
+## Does not mutate the input list. Uses an `O(n^2)` in-place comparison sort backed by
+## `cmp_str()`, which is deterministic and requires no closure support in AOT builds.
+## @param items: Input list of values to stringify and sort.
+## @returns New list of strings sorted ascending according to `cmp_str()`.
+## @example Sorting package names deterministically
+## ```kirana
+## from strutil import sort_strings
+##
+## pkgs = ["kiranavec", "kiranadb", "kiranalint"]
+## ordered = sort_strings(pkgs)
+## # ["kiranadb", "kiranalint", "kiranavec"]
+## ```
+## @example Empty and single-element lists
+## ```kirana
+## from strutil import sort_strings
+##
+## sort_strings([])          # []
+## sort_strings(["kpkg"])    # ["kpkg"]
+## ```
+## @example Mixed non-string items
+## ```kirana
+## from strutil import sort_strings
+##
+## sort_strings([10, 2, 1])  # ["1", "10", "2"] (lexicographical string order)
+## ```
 def sort_strings(items: list) -> list:
     arr = []
     idx = 0

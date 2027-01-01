@@ -1,8 +1,9 @@
 # kirana: language=en
 ## kiranapkg.semver — Semantic Versioning Parser, Comparator & Range Matcher.
 ##
-## Supports `v`-prefixed or bare versions (`0.7.0`, `v0.6.1`, `1.2.3-rc.1`) and standard
-## ranges (`latest`, `*`, exact, `^`, `~`, `>=`, `>`, `<=`, `<`).
+## Parses bare or `v`/`V`-prefixed SemVer 2.0 strings (`0.7.0`, `v0.6.1`, `1.2.3-rc.1+build5`),
+## strips build metadata before comparison, and evaluates standard dependency constraints
+## (`latest`, `*`, exact, `=`, `^`, `~`, `>=`, `>`, `<=`, `<`).
 
 from strutil import starts_with, is_digits, cmp_str
 
@@ -11,9 +12,37 @@ def _parse_int_part(s: str) -> int:
         return -1
     return int(s)
 
-## Parses a semantic version string (e.g., `"v0.7.0"` or `"1.2.3-alpha.1"`).
-## @param raw: Version string to parse.
+## Parses a Semantic Versioning 2.0 string into integer components and pre-release metadata.
+##
+## Strips surrounding whitespace, an optional leading `v` or `V`, and any `+build` metadata
+## suffix. Requires exactly three non-negative integer segments (`major.minor.patch`); an
+## optional `-prerelease` suffix is preserved verbatim in `pre` and `normalized`.
+## @param raw: Raw version string (e.g., `"v0.7.1"`, `"1.2.3-rc.1+build5"`).
 ## @returns Dict with `ok`, `major`, `minor`, `patch`, `pre`, `normalized`, and `raw`.
+##   When `ok` is `false`, numeric fields are `0` and `pre`/`normalized` are `""`.
+## @example Parsing stable and v-prefixed versions
+## ```kirana
+## from semver import parse_semver
+##
+## p = parse_semver("v0.7.1")
+## # p["ok"] == true, p["major"] == 0, p["minor"] == 7, p["patch"] == 1
+## # p["normalized"] == "0.7.1"
+## ```
+## @example Parsing pre-release and build metadata
+## ```kirana
+## from semver import parse_semver
+##
+## pre = parse_semver("1.2.3-rc.1+build5")
+## # pre["ok"] == true, pre["pre"] == "rc.1", pre["normalized"] == "1.2.3-rc.1"
+## ```
+## @example Handling malformed or partial version strings
+## ```kirana
+## from semver import parse_semver
+##
+## parse_semver("1.2")["ok"]       # false (missing patch component)
+## parse_semver("not-a-ver")["ok"] # false
+## parse_semver("")["ok"]          # false
+## ```
 def parse_semver(raw: str) -> dict:
     s = raw.strip()
     if s.length() == 0:
@@ -49,10 +78,37 @@ def parse_semver(raw: str) -> dict:
         "raw": raw
     }
 
-## Compares two parsed or raw semver strings (`a` vs `b`).
-## @param a: First semver string.
-## @param b: Second semver string.
+## Compares two semantic version strings by precedence (`a` vs. `b`).
+##
+## Compares `major`, `minor`, and `patch` numerically. A stable release always sorts
+## higher than a pre-release with the same `major.minor.patch` (`1.0.0 > 1.0.0-alpha.1`).
+## Two pre-release strings on the same base version are compared lexicographically via
+## `cmp_str()`. If either input fails `parse_semver()`, falls back to `cmp_str(a, b)`.
+## @param a: First version string.
+## @param b: Second version string.
 ## @returns `-1` if `a < b`, `0` if `a == b`, or `1` if `a > b`.
+## @see parse_semver
+## @example Ordering release tags
+## ```kirana
+## from semver import compare_versions
+##
+## compare_versions("v0.6.1", "v0.7.0")  # -1
+## compare_versions("0.7.0", "v0.7.0")   # 0 (leading 'v' is ignored)
+## compare_versions("1.10.0", "1.2.0")   # 1 (numeric, not string order)
+## ```
+## @example Comparing stable vs. pre-release versions
+## ```kirana
+## from semver import compare_versions
+##
+## compare_versions("1.0.0", "1.0.0-rc.1")        # 1 (stable > pre-release)
+## compare_versions("1.0.0-alpha.1", "1.0.0-rc.1") # -1
+## ```
+## @example Fallback when non-semver tags are compared
+## ```kirana
+## from semver import compare_versions
+##
+## compare_versions("nightly-a", "nightly-b")  # -1 (lexicographical fallback)
+## ```
 def compare_versions(a: str, b: str) -> int:
     pa = parse_semver(a)
     pb = parse_semver(b)
@@ -72,9 +128,30 @@ def compare_versions(a: str, b: str) -> int:
         return -1
     return cmp_str(pa["pre"], pb["pre"])
 
-## Validates whether `range_spec` is a recognized semver range expression.
-## @param range_spec: Constraint string (e.g., `"^0.6.1"`, `"~0.7.0"`, `">=0.5.0"`, `"latest"`).
-## @returns `true` if syntactically valid.
+## Validates whether `range_spec` is a recognized single-operator SemVer range expression.
+##
+## Accepts `""`, `"latest"`, `"*"`, bare or `=`-prefixed exact versions, caret (`^`),
+## tilde (`~`), and relational bounds (`>=`, `<=`, `>`, `<`) followed by a valid SemVer.
+## Compound ranges joined by spaces or `||` are not supported and return `false`.
+## @param range_spec: Candidate constraint string from CLI or `kirana.json`.
+## @returns `true` if `range_spec` is syntactically valid; `false` otherwise.
+## @see satisfies
+## @example Checking valid single-operator ranges
+## ```kirana
+## from semver import is_valid_range
+##
+## is_valid_range("latest")   # true
+## is_valid_range("^0.6.1")   # true
+## is_valid_range("~0.7.0")   # true
+## is_valid_range(">=0.5.0")  # true
+## ```
+## @example Rejecting malformed or unsupported expressions
+## ```kirana
+## from semver import is_valid_range
+##
+## is_valid_range("^bad")             # false
+## is_valid_range(">=0.5.0 <1.0.0")   # false (compound ranges unsupported)
+## ```
 def is_valid_range(range_spec: str) -> bool:
     r = range_spec.strip()
     if r == "" or r == "latest" or r == "*":
@@ -88,10 +165,42 @@ def is_valid_range(range_spec: str) -> bool:
         return parse_semver(r[1 : r.length()])["ok"]
     return parse_semver(r)["ok"]
 
-## Checks whether `version` satisfies `range_spec` (following SemVer 2.0 caret/tilde rules).
-## @param version: Candidate version string (e.g., `"v0.6.2"`).
-## @param range_spec: Version constraint (e.g., `"^0.6.1"`, `"~0.6.0"`, `"latest"`).
-## @returns `true` if `version` matches `range_spec`.
+## Evaluates whether `version` satisfies the constraint `range_spec`.
+##
+## Implements SemVer caret and tilde semantics:
+## - `^M.m.p` locks the leftmost non-zero component (`^1.2.0` allows `1.x.x`, `^0.6.1`
+##   allows `0.6.x`, and `^0.0.3` matches only `0.0.3`).
+## - `~M.m.p` locks `major` and `minor`, allowing patch updates (`>= M.m.p`).
+## - `""`, `"latest"`, and `"*"` match any stable version (`pre == ""`).
+## - If `version` is not valid SemVer, falls back to trimmed exact string equality.
+## @param version: Candidate version or release tag (e.g., `"v0.6.4"`).
+## @param range_spec: Constraint expression (e.g., `"^0.6.1"`, `"~0.6.0"`, `"latest"`).
+## @returns `true` if `version` satisfies `range_spec`; `false` otherwise.
+## @see pick_best_version
+## @example Evaluating caret ranges on 0.x and 1.x versions
+## ```kirana
+## from semver import satisfies
+##
+## satisfies("v0.6.4", "^0.6.1")  # true  (0.6.x allowed)
+## satisfies("v0.7.0", "^0.6.1")  # false (minor bump breaks 0.x caret)
+## satisfies("v1.5.0", "^1.2.0")  # true  (1.x.x allowed)
+## satisfies("v2.0.0", "^1.2.0")  # false (major bump excluded)
+## ```
+## @example Evaluating tilde, relational, and wildcard constraints
+## ```kirana
+## from semver import satisfies
+##
+## satisfies("v0.6.9", "~0.6.1")      # true
+## satisfies("v0.7.0", ">=0.6.1")     # true
+## satisfies("v1.0.0-rc.1", "latest") # false (pre-releases excluded by latest)
+## ```
+## @example Exact string fallback for non-semver tags
+## ```kirana
+## from semver import satisfies
+##
+## satisfies("nightly", "nightly")  # true
+## satisfies("nightly", "stable")   # false
+## ```
 def satisfies(version: str, range_spec: str) -> bool:
     pv = parse_semver(version)
     if not pv["ok"]:
@@ -131,10 +240,37 @@ def satisfies(version: str, range_spec: str) -> bool:
         return pv["major"] == pb["major"] and pv["minor"] == pb["minor"]
     return compare_versions(version, r) == 0
 
-## Selects the highest semantic version from `tags` that satisfies `range_spec`.
+## Selects the highest-precedence tag from `tags` that satisfies `range_spec`.
+##
+## For `"latest"`, `"*"`, or `""`, prefers stable releases (`pre == ""`). If no stable
+## release exists in `tags`, performs a second pass and selects the highest valid
+## pre-release SemVer tag instead of failing.
 ## @param tags: List of candidate release tag strings (e.g., `["v0.6.0", "v0.6.1"]`).
-## @param range_spec: Version constraint string (default `"latest"`).
-## @returns Best matching tag string, or `""` when no tag satisfies the constraint.
+## @param range_spec: SemVer constraint string (default `"latest"`).
+## @returns Best matching tag string preserved as listed in `tags`, or `""` if none match.
+## @see satisfies
+## @example Selecting the highest compatible release tag
+## ```kirana
+## from semver import pick_best_version
+##
+## tags = ["v0.5.0", "v0.6.0", "v0.6.1", "v0.7.0-rc.1", "v0.7.0"]
+## pick_best_version(tags, "latest")  # "v0.7.0"
+## pick_best_version(tags, "^0.6.0")  # "v0.6.1"
+## pick_best_version(tags, "0.6.0")   # "v0.6.0"
+## ```
+## @example Falling back to pre-releases when no stable tags exist
+## ```kirana
+## from semver import pick_best_version
+##
+## pre_only = ["v0.1.0-alpha.1", "v0.1.0-rc.1"]
+## pick_best_version(pre_only, "latest")  # "v0.1.0-rc.1"
+## ```
+## @example Returning empty string when no tag matches
+## ```kirana
+## from semver import pick_best_version
+##
+## pick_best_version(["v0.6.0", "v0.6.1"], ">=1.0.0")  # ""
+## ```
 def pick_best_version(tags: list, range_spec: str = "latest") -> str:
     best = ""
     for t in tags:

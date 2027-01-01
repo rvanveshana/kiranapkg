@@ -1,19 +1,42 @@
 # kirana: language=en
 ## kiranapkg.sources — Package Specifier Parser, URL Security Checks & Typo Suggestions.
 ##
-## Parses all 5 supported Kirana package source forms:
-## 1. Curated/custom registry name: `kiranalint`, `kiranadb@^0.6.1`
-## 2. GitHub shorthand: `github:owner/repo`, `github:owner/repo@v1.2.0`
-## 3. Arbitrary Git URL: `git+https://host/org/repo.git#v1.0.0`
-## 4. Direct HTTPS archive URL: `https://host/path/pkg.tar.gz` or `.zip`
-## 5. Local path dependency: `path:../my-lib`
+## Parses all 5 supported Kirana package source forms into a normalized descriptor dict:
+## 1. Official or custom registry name: `kiranalint`, `kiranadb@^0.6.1`
+## 2. GitHub release shorthand: `github:owner/repo`, `github:owner/repo@v1.2.0`
+## 3. Arbitrary Git repository URL: `git+https://host/org/repo.git#v1.0.0`
+## 4. Direct HTTPS archive URL: `https://host/path/pkg.tar.gz`, `.tgz`, or `.zip`
+## 5. Local filesystem directory: `path:../my-lib`
 
 from semver import is_valid_range
 from strutil import starts_with, ends_with, is_pkg_char
 
-## Validates a Kirana package identifier (alphanumeric, `-`, `_`, `.`, no path separators).
-## @param name: Candidate package name.
-## @returns `true` if `name` is safe and well-formed.
+## Validates whether `name` is a safe Kirana package identifier.
+##
+## Requires length between 1 and 64 characters inclusive, only `[A-Za-z0-9._-]` characters,
+## and explicitly rejects `.`, `..`, embedded `..` segments, slashes (`/` or `\`), and
+## spaces so package names can safely be joined as single directory segments under
+## `.kirana/deps/` or `<KPKG_HOME>/global/`.
+## @param name: Candidate package name string.
+## @returns `true` if `name` is safe and well-formed; `false` otherwise.
+## @see parse_source_spec
+## @example Valid package names
+## ```kirana
+## from sources import is_valid_pkg_name
+##
+## is_valid_pkg_name("kiranavec")        # true
+## is_valid_pkg_name("kirana-embedded")  # true
+## is_valid_pkg_name("acme_http.v2")     # true
+## ```
+## @example Rejecting path traversal, spaces, and empty names
+## ```kirana
+## from sources import is_valid_pkg_name
+##
+## is_valid_pkg_name("")           # false
+## is_valid_pkg_name("../escape")  # false
+## is_valid_pkg_name("my lib")     # false
+## is_valid_pkg_name("a/b")        # false
+## ```
 def is_valid_pkg_name(name: str) -> bool:
     if name.length() == 0 or name.length() > 64:
         return false
@@ -74,9 +97,56 @@ def _fail_spec(code: str, msg: str, hint: str) -> dict:
     }
 
 ## Parses a CLI or `kirana.json` package specifier into a structured source descriptor.
-## @param spec: Specifier string (registry name, `github:...`, `git+https://...`, `https://...`, or `path:...`).
-## @param alias_name: Optional explicit package name override from `--as <name>`.
-## @returns Structured source dict (`ok`, `kind`, `name`, `version_range`, `repo`, `url`, `ref`, `local_path`).
+##
+## Evaluates input in strict security-first precedence order:
+## 1. Rejects empty specs (`E_INVALID_SPEC`), invalid `--as` aliases (`E_INVALID_NAME`),
+##    and plain `http://` or `git+http://` URLs (`E_INSECURE_URL`).
+## 2. Matches `path:<dir>` -> `kind = "path"`.
+## 3. Matches `github:<owner>/<repo>[@<ver>]` -> `kind = "github"` (strips optional `.git`).
+## 4. Matches `git+https://...[#<ref>]` or `https://...repo.git` -> `kind = "git"`.
+## 5. Matches `https://...` ending in `.tar.gz`, `.tgz`, or `.zip` (ignoring query string)
+##    -> `kind = "archive"`, rejecting other HTTPS URLs with `E_UNSUPPORTED_URL`.
+## 6. Treats remaining specs as `<registry_name>[@<range>]` -> `kind = "registry"`,
+##    validating the package name (`E_INVALID_NAME`) and SemVer range (`E_INVALID_VERSION`).
+## @param spec: Specifier string from CLI arguments or `kirana.json`.
+## @param alias_name: Optional explicit package name override from `--as <name>` (default `""`).
+## @returns Dict with `ok`, `code`, `error`, `hint`, `kind`, `name`, `version_range`,
+##   `repo`, `url`, `ref`, `local_path`, `raw`, and (for registry specs) `registry_name`.
+## @see is_valid_pkg_name
+## @see install_package
+## @example Parsing registry and GitHub specifiers
+## ```kirana
+## from sources import parse_source_spec
+##
+## reg = parse_source_spec("kiranalint@^0.6.1")
+## # reg["kind"] == "registry", reg["registry_name"] == "kiranalint"
+##
+## gh = parse_source_spec("github:acme/k-http@v1.2.0")
+## # gh["kind"] == "github", gh["repo"] == "acme/k-http", gh["name"] == "k-http"
+## ```
+## @example Parsing Git URLs, direct HTTPS archives with `--as`, and local paths
+## ```kirana
+## from sources import parse_source_spec
+##
+## g = parse_source_spec("git+https://gitlab.com/team/mylib.git#main")
+## # g["kind"] == "git", g["ref"] == "main", g["name"] == "mylib"
+##
+## arc = parse_source_spec("https://releases.example.com/foo-1.0.tar.gz", "foo")
+## # arc["kind"] == "archive", arc["name"] == "foo"
+##
+## loc = parse_source_spec("path:../shared-lib")
+## # loc["kind"] == "path", loc["local_path"] == "../shared-lib"
+## ```
+## @example Handling insecure HTTP URLs and unsupported remote links
+## ```kirana
+## from sources import parse_source_spec
+##
+## bad_http = parse_source_spec("http://example.com/pkg.tar.gz")
+## # bad_http["ok"] == false, bad_http["code"] == "E_INSECURE_URL"
+##
+## bad_page = parse_source_spec("https://example.com/index.html")
+## # bad_page["ok"] == false, bad_page["code"] == "E_UNSUPPORTED_URL"
+## ```
 def parse_source_spec(spec: str, alias_name: str = "") -> dict:
     raw = spec.strip()
     if raw == "":
@@ -232,10 +302,29 @@ def _shared_bigram_score(a: str, b: str) -> int:
         i = i + 1
     return score
 
-## Suggests the closest known package name from `known_names` when a user makes a typo.
+## Suggests the closest known package name from `known_names` for a mistyped query.
+##
+## Scores each candidate case-insensitively by substring containment (+20) and shared
+## 2-character bigrams (+3 each). Candidates must exceed the minimum threshold of `5`
+## to avoid misleading suggestions on completely unrelated queries.
 ## @param query: Unknown package name entered by the user.
-## @param known_names: List of valid package names from the registry.
-## @returns Best matching name, or `""` if none is close.
+## @param known_names: List of valid package names from the merged registry catalog.
+## @returns Closest matching package name, or `""` when no candidate exceeds the threshold.
+## @example Suggesting fixes for common typos
+## ```kirana
+## from registry import official_catalog
+## from sources import suggest_similar
+##
+## names = official_catalog().keys()
+## suggest_similar("kirnalint", names)     # "kiranalint"
+## suggest_similar("kirana-embed", names)  # "kirana-embedded"
+## ```
+## @example Returning empty string for unrelated names
+## ```kirana
+## from sources import suggest_similar
+##
+## suggest_similar("zzz", ["kiranalint", "kiranavec"])  # ""
+## ```
 def suggest_similar(query: str, known_names: list) -> str:
     best = ""
     best_score = 5
