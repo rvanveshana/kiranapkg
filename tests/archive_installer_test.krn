@@ -10,7 +10,7 @@ from paths import ensure_dir, remove_tree, project_deps_dir
 from diag import DiagLog
 from archive import (
     compute_sha256, parse_sha256sums, is_safe_archive_entry,
-    extract_archive, validate_kirana_package
+    extract_archive, validate_kirana_package, tar_bin
 )
 from commands import cmd_init, cmd_add, cmd_list, cmd_sync, cmd_remove
 
@@ -37,7 +37,7 @@ def _test_real_archive_sha256_and_validation():
     write_text(path_join(good_src, "src/lib.krn"), "def greet():\n    return 'hi'\n")
 
     arc_path = path_join(base, "demo-lib.tar.gz")
-    pack = run_cmd(["tar", "-czf", arc_path, "-C", base, "good_pkg"], 15000)
+    pack = run_cmd([tar_bin(), "-czf", arc_path, "-C", base, "good_pkg"], 15000)
     assert_true(pack["ok"], "tar pack failed: " + str(pack["stderr"]))
 
     h = compute_sha256(arc_path)

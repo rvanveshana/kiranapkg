@@ -86,11 +86,20 @@ def is_safe_archive_entry(entry: str) -> bool:
             return false
     return true
 
+## Returns the platform-safe `tar` executable (`System32\tar.exe` bsdtar on Windows to avoid GNU tar `D:` host errors).
+## @returns Executable path or `"tar"`.
+def tar_bin() -> str:
+    if platform() == "windows":
+        win_tar = "C:\\Windows\\System32\\tar.exe"
+        if is_file(win_tar):
+            return win_tar
+    return "tar"
+
 ## Lists entries inside a `.tar.gz`, `.tgz`, or `.zip` archive and rejects any unsafe member paths.
 ## @param archive_path: Local path to the archive file.
 ## @returns Dict with `ok`, `entries`, `unsafe_entry`, and `error`.
 def inspect_archive_safety(archive_path: str) -> dict:
-    res = run_os_cmd(["tar", "-tf", archive_path], 30000)
+    res = run_os_cmd([tar_bin(), "-tf", archive_path], 30000)
     if not res["ok"] and ends_with(archive_path.lower(), ".zip"):
         res = run_os_cmd(["unzip", "-Z1", archive_path], 30000)
     if not res["ok"]:
@@ -124,7 +133,7 @@ def extract_archive(archive_path: str, dest_dir: str) -> dict:
         return {"ok": false, "root_dir": "", "unsafe_entry": check["unsafe_entry"], "error": check["error"]}
     remove_tree(dest_dir)
     ensure_dir(dest_dir)
-    res = run_os_cmd(["tar", "-xf", archive_path, "-C", dest_dir], 60000)
+    res = run_os_cmd([tar_bin(), "-xf", archive_path, "-C", dest_dir], 60000)
     if not res["ok"] and ends_with(archive_path.lower(), ".zip"):
         res = run_os_cmd(["unzip", "-q", "-o", archive_path, "-d", dest_dir], 60000)
     if not res["ok"]:
