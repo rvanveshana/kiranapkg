@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /kiranapkg/latest/
 Disallow: /kiranapkg/v*/
-Sitemap: /kiranapkg/sitemap.xml
+Sitemap: https://rvanveshana.github.io/kiranapkg/sitemap.xml
